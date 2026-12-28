@@ -10,7 +10,7 @@
 // periodically. When the exporter breaks, this is almost always the file to
 // fix. App id 936619743392459 is the well-known Instagram Web app id.
 
-import { bestDash } from "./mp4mux.js";
+import { bestDash, bestDashDetailed, bestDashFallback, parseDashReps, rankVideoRenditions } from "./mp4mux.js";
 const APP_ID = "936619743392459";
 const ORIGIN = "https://www.instagram.com";
 
@@ -77,9 +77,10 @@ let paceChain = Promise.resolve();
 let lastRequestAt = 0;
 let reportWait = null;
 
-function pace() {
+function pace(minGapMs = PACE_MS) {
   const turn = paceChain.then(async () => {
-    const wait = lastRequestAt + PACE_MS + Math.random() * 400 - Date.now();
+    const jitter = minGapMs >= PACE_MS ? 400 : 120;
+    const wait = lastRequestAt + minGapMs + Math.random() * jitter - Date.now();
     if (wait > 0) await delay(wait);
     lastRequestAt = Date.now();
   });
@@ -100,13 +101,13 @@ async function backOff(seconds) {
 
 // GET an instagram.com JSON endpoint with the headers IG's web client sends.
 // 429s back off with a countdown; 5xx and network errors retry briefly.
-async function fetchJson(path) {
+async function fetchJson(path, { paceMs = PACE_MS } = {}) {
   const url = path.startsWith("http") ? path : ORIGIN + path;
   let retries = 0;
   let throttled = 0;
 
   for (;;) {
-    await pace();
+    await pace(paceMs);
     let res;
     try {
       res = await fetch(url, {
@@ -280,20 +281,58 @@ function pickImageUrl(node) {
   return Array.isArray(cands) && cands.length ? cands[0].url : null;
 }
 
+function sortedVideoVersions(node) {
+  const vers = Array.isArray(node?.video_versions)
+    ? node.video_versions.filter((v) => v?.url).map((v) => ({
+        url: v.url,
+        height: v.height || 0,
+        width: v.width || 0,
+        bandwidth: v.bandwidth || 0,
+        codecs: v.codecs || "",
+        fps: v.frame_rate || v.fps || 0,
+        container: "mp4",
+        source: "progressive",
+      }))
+    : [];
+  return rankVideoRenditions(vers);
+}
+
 function pickVideoUrl(node) {
-  const vers = node?.video_versions;
-  return Array.isArray(vers) && vers.length ? vers[0].url : null;
+  const vers = sortedVideoVersions(node);
+  return vers.length ? vers[0].url : null;
 }
 
 // Turn one raw feed/media node into its constituent media files.
 function mediaFromNode(node) {
   const out = [];
   if (node.media_type === 2) {
-    const url = pickVideoUrl(node);
-    // Instagram's best video is often only in its DASH manifest, as separate
-    // video and audio files; `dash` points at them when they beat the MP4.
-    const dash = bestDash(node.video_dash_manifest, Math.max(0, ...(node.video_versions || []).map((v) => v.height || 0)));
-    if (url) out.push({ url, type: "mp4", isVideo: true, dash });
+    const vers = sortedVideoVersions(node);
+    const url = vers.length ? vers[0].url : null;
+    const bestProgHeight = Math.max(0, ...vers.map((v) => v.height || 0));
+    const bestProgBandwidth = Math.max(0, ...vers.map((v) => v.bandwidth || 0));
+    const progressiveCandidates = vers;
+    const dashReps = parseDashReps(node.video_dash_manifest);
+    // Instagram's best video is often in its DASH manifest, as separate video and audio files;
+    // `dash` points at them when they meet or beat the best progressive MP4.
+    const dash = bestDashDetailed(node.video_dash_manifest, bestProgHeight, bestProgBandwidth);
+    const dashFallback = bestDashFallback(node.video_dash_manifest);
+    const hasAudio = node.has_audio !== false;
+    const availableRenditions = [
+      ...progressiveCandidates.map((v) => ({ ...v, requiresMux: false })),
+      ...dashReps.map((r) => ({ ...r, requiresMux: r.mime.startsWith("video/") })),
+    ];
+    if (url || dash) {
+      out.push({
+        url,
+        progressiveCandidates,
+        type: "mp4",
+        isVideo: true,
+        dash,
+        dashFallback,
+        hasAudio,
+        availableRenditions,
+      });
+    }
     // The poster frame is useful context for reels/videos.
     const thumb = pickImageUrl(node);
     if (thumb) out.push({ url: thumb, type: "jpg", isVideo: false, isThumb: true });
@@ -366,8 +405,8 @@ export function shortcodeToMediaId(shortcode) {
 }
 
 /** Fetch a single media item by its numeric id. Returns the raw item node. */
-export async function getMediaInfo(mediaId) {
-  const data = await fetchJson(`/api/v1/media/${mediaId}/info/`);
+export async function getMediaInfo(mediaId, { paceMs = 250 } = {}) {
+  const data = await fetchJson(`/api/v1/media/${mediaId}/info/`, { paceMs });
   const item = Array.isArray(data.items) ? data.items[0] : null;
   if (!item) throw new IGError("Could not load that post.", 404);
   return item;
@@ -397,22 +436,132 @@ export async function getReel(reelId) {
 /** Highlights tray for a user → [{ id (numeric string), title }]. */
 /**
  * Your saved collections: the automatic "All posts" one and those you made.
+ * Follows Relay cursor pagination (`page_info.has_next_page` / `end_cursor`)
+ * with ID deduplication and repeated-cursor / max-page guards.
  * @returns {Promise<Array<{id: string, name: string, count: number|null, auto: boolean}>>}
  */
-export async function getCollections() {
-  const data = await graphql(DOC_SAVED_COLLECTIONS, {
-    collection_types: ["ALL_MEDIA_AUTO_COLLECTION", "PLAYLIST_AUTO_COLLECTION", "MEDIA", "AUDIO_AUTO_COLLECTION"],
-    first: 100,
-  });
-  const edges = data?.viewer?.collections_unified_with_auto_collections?.edges || [];
-  return edges
-    .map(({ node }) => ({
-      id: String(node.collection_id || ""),
-      name: node.collection_name || "Saved",
-      count: node.collection_media_count ?? null,
-      auto: node.__typename !== "MediaCollection",
-    }))
-    .filter((c) => c.id);
+export async function getCollections(gqlFn = graphql, maxPages = 50) {
+  const { collections } = await _fetchCollectionsPaged(gqlFn, maxPages);
+  return collections;
+}
+
+/**
+ * Strict version of getCollections() that throws if pagination stops with
+ * `has_next_page === true` (missing/repeated cursor or maxPages reached).
+ */
+export async function getCollectionsStrict(gqlFn = graphql, maxPages = 50) {
+  const { collections, complete, reason } = await _fetchCollectionsPaged(gqlFn, maxPages);
+  if (!complete) {
+    throw new IGError(
+      `Could not retrieve complete saved collections (${reason}). Aborting unassigned export to avoid misclassifying assigned posts.`,
+      0
+    );
+  }
+  return collections;
+}
+
+const NAMED_COLLECTION_TYPENAMES = new Set([
+  "MediaCollection",
+  "IGMediaCollection",
+  "XDTMediaCollection",
+]);
+
+const AUTO_COLLECTION_TYPENAME_RE = /^(?:IG|XDT)?(?:AllMedia|Audio|Playlist)AutoCollection$/;
+const AUTO_COLLECTION_TYPES = new Set([
+  "ALL_MEDIA_AUTO_COLLECTION",
+  "AUDIO_AUTO_COLLECTION",
+  "PLAYLIST_AUTO_COLLECTION",
+]);
+
+/**
+ * Classify a GraphQL collection node structurally into:
+ *   - { known: true, auto: false } for user-created named collections
+ *   - { known: true, auto: true }  for verified Instagram automatic/system collections
+ *   - { known: false, auto: false } for genuinely unknown/ambiguous types (must abort strict mode)
+ */
+export function classifyCollectionNode(node) {
+  const tname = String(node?.__typename || "").trim();
+  const ctype = String(node?.collection_type || "").trim();
+
+  if (NAMED_COLLECTION_TYPENAMES.has(tname) || ctype === "MEDIA") {
+    return { known: true, auto: false };
+  }
+  if (AUTO_COLLECTION_TYPENAME_RE.test(tname) || AUTO_COLLECTION_TYPES.has(ctype)) {
+    return { known: true, auto: true };
+  }
+  if (!tname && !ctype) {
+    return { known: false, auto: false };
+  }
+  return { known: false, auto: false };
+}
+
+async function _fetchCollectionsPaged(gqlFn, maxPages) {
+  const out = [];
+  const seenIds = new Set();
+  const seenCursors = new Set();
+  let after = null;
+  let complete = true;
+  let reason = "";
+
+  for (let page = 0; page < maxPages; page++) {
+    const vars = {
+      collection_types: ["ALL_MEDIA_AUTO_COLLECTION", "PLAYLIST_AUTO_COLLECTION", "MEDIA", "AUDIO_AUTO_COLLECTION"],
+      first: 100,
+      ...(after ? { after } : {}),
+    };
+    const data = await gqlFn(DOC_SAVED_COLLECTIONS, vars);
+    const conn = data?.viewer?.collections_unified_with_auto_collections;
+    if (!conn || !Array.isArray(conn.edges)) {
+      complete = false;
+      reason = "malformed collections response (missing edges)";
+      break;
+    }
+
+    for (const edge of conn.edges) {
+      const node = edge?.node;
+      const id = String(node?.collection_id || "");
+      if (!id || seenIds.has(id)) continue;
+      seenIds.add(id);
+      const cls = classifyCollectionNode(node);
+      if (!cls.known) {
+        complete = false;
+        reason = `unrecognized collection type: ${node?.__typename || node?.collection_type || "missing"}`;
+        break;
+      }
+      out.push({
+        id,
+        name: node.collection_name || "Saved",
+        count: node.collection_media_count ?? null,
+        auto: cls.auto,
+      });
+    }
+    if (!complete) break;
+
+    const pageInfo = conn.page_info;
+    const nextCursor = pageInfo?.end_cursor ? String(pageInfo.end_cursor) : "";
+    if (!pageInfo?.has_next_page) {
+      break;
+    }
+    if (!nextCursor) {
+      complete = false;
+      reason = "has_next_page is true but end_cursor is missing";
+      break;
+    }
+    if (seenCursors.has(nextCursor)) {
+      complete = false;
+      reason = "repeated pagination cursor";
+      break;
+    }
+    if (page === maxPages - 1) {
+      complete = false;
+      reason = `reached maxPages (${maxPages}) with more pages remaining`;
+      break;
+    }
+    seenCursors.add(nextCursor);
+    after = nextCursor;
+  }
+
+  return { collections: out, complete, reason };
 }
 
 /**
@@ -429,6 +578,128 @@ export async function paginateSaved(collectionId, onItems) {
     if (!data.more_available || !data.next_max_id) return;
     maxId = data.next_max_id;
   }
+}
+
+/**
+ * Strict saved-feed paginator for unassigned identification.
+ * Throws IGError on malformed responses, missing/repeated cursors when
+ * `more_available === true`, or max-page overflow.
+ */
+export async function paginateSavedStrict(collectionId, onItems, fetchFn = fetchJson, maxPages = 1000) {
+  const base = collectionId && collectionId !== "all" ? `/api/v1/feed/collection/${collectionId}/posts/` : "/api/v1/feed/saved/posts/";
+  let maxId = "";
+  const seenCursors = new Set();
+
+  for (let page = 0; page < maxPages; page++) {
+    const data = await fetchFn(base + (maxId ? `?max_id=${encodeURIComponent(maxId)}` : ""));
+    if (!data || !Array.isArray(data.items)) {
+      throw new IGError(`Incomplete response while paging ${collectionId === "all" ? "all saved posts" : `collection ${collectionId}`}.`, 0);
+    }
+    const items = data.items.map((i) => i?.media).filter(Boolean);
+    if (await onItems(items)) return;
+    if (!data.more_available) return;
+
+    const next = data.next_max_id ? String(data.next_max_id) : "";
+    if (!next) {
+      throw new IGError(`Incomplete pagination (missing next_max_id) for ${collectionId === "all" ? "all saved posts" : `collection ${collectionId}`}.`, 0);
+    }
+    if (seenCursors.has(next)) {
+      throw new IGError(`Repeated pagination cursor for ${collectionId === "all" ? "all saved posts" : `collection ${collectionId}`}.`, 0);
+    }
+    if (page === maxPages - 1) {
+      throw new IGError(`Reached maxPages (${maxPages}) while paging ${collectionId}.`, 0);
+    }
+    seenCursors.add(next);
+    maxId = next;
+  }
+}
+
+function stableNodeIds(raw, ex) {
+  const shortcode = String(ex?.shortcode || raw?.code || "").trim();
+  const pk = raw?.pk != null ? String(raw.pk).trim() : "";
+  const id = raw?.id != null ? String(raw.id).split("_")[0].trim() : "";
+  const mediaId = pk || id;
+  return { shortcode, mediaId };
+}
+
+/**
+ * Reliably identify saved posts belonging to zero named collections by comparing
+ * the complete saved-post inventory against every page of every named collection.
+ * Throws IGError on any incomplete pagination, error, or ambiguous post identity.
+ */
+export async function findUnassignedSavedPosts({
+  getCollectionsFn = getCollectionsStrict,
+  paginateSavedFn = paginateSavedStrict,
+  extractFn = extractMedia,
+  onProgress = null,
+} = {}) {
+  onProgress?.("Loading all saved collections…");
+  const allCollections = await getCollectionsFn();
+  const namedCols = allCollections.filter((c) => !c.auto);
+
+  const assignedShortcodes = new Set();
+  const assignedMediaIds = new Set();
+
+  let colCursor = 0;
+  const colWorkers = Array.from({ length: Math.min(2, Math.max(1, namedCols.length)) }, async () => {
+    while (colCursor < namedCols.length) {
+      const idx = colCursor++;
+      const col = namedCols[idx];
+      onProgress?.(`Scanning collection ${idx + 1}/${namedCols.length}: ${col.name}…`);
+      await paginateSavedFn(col.id, (rawItems) => {
+        for (const raw of rawItems) {
+          const ex = extractFn(raw);
+          const { shortcode, mediaId } = stableNodeIds(raw, ex);
+          if (!shortcode && !mediaId) {
+            throw new IGError(`Ambiguous post without identifier in collection "${col.name}".`, 0);
+          }
+          if (shortcode) assignedShortcodes.add(shortcode);
+          if (mediaId) assignedMediaIds.add(mediaId);
+        }
+      });
+    }
+  });
+  await Promise.all(colWorkers);
+
+  onProgress?.("Loading complete saved posts inventory…");
+  const seenSaved = new Set();
+  const unassignedItems = [];
+  let totalSaved = 0;
+  let assignedCount = 0;
+
+  await paginateSavedFn("all", (rawItems) => {
+    for (const raw of rawItems) {
+      const ex = extractFn(raw);
+      const { shortcode, mediaId } = stableNodeIds(raw, ex);
+      if (!shortcode && !mediaId) {
+        throw new IGError("Ambiguous saved post without stable identifier; aborting unassigned export.", 0);
+      }
+      const dedupeKey = shortcode || mediaId;
+      if (seenSaved.has(dedupeKey)) continue;
+      seenSaved.add(dedupeKey);
+      totalSaved++;
+
+      const inNamedSet = (shortcode && assignedShortcodes.has(shortcode)) || (mediaId && assignedMediaIds.has(mediaId));
+      const hasEmbeddedCollectionIds = Array.isArray(raw?.saved_collection_ids) && raw.saved_collection_ids.length > 0;
+      if (inNamedSet || hasEmbeddedCollectionIds) {
+        assignedCount++;
+      } else {
+        unassignedItems.push(ex);
+      }
+    }
+    onProgress?.(`Checked ${totalSaved} saved posts (${unassignedItems.length} unassigned)…`);
+  });
+
+  unassignedItems.sort((a, b) => b.takenAt - a.takenAt);
+  return {
+    unassignedItems,
+    stats: {
+      totalSaved,
+      namedCollectionsCount: namedCols.length,
+      assignedCount,
+      unassignedCount: unassignedItems.length,
+    },
+  };
 }
 
 /**

@@ -8,14 +8,28 @@
 // It receives one job at a time from background.js, streams progress back, and
 // hands the finished blob URL + filename to the service worker to download.
 
-import { createZip } from "./src/zip.js";
+import { createZip, createZipParts } from "./src/zip.js";
 import { planMedia, chatFolder, chatText, chatJson, chatMarkdown } from "./src/chatarchive.js";
 import { chatPage, inboxPage } from "./src/chatpage.js";
-import { pad, dateStr, sanitize, ident, fileBase } from "./src/names.js";
+import { pad, dateStr, sanitize, ident, fileBase, savedExportName } from "./src/names.js";
 import { profilePage } from "./src/profilepage.js";
 import { usersCsv, snapshotOf, compare } from "./src/audience.js";
-import { muxDash } from "./src/mp4mux.js";
+import { muxDash, selectAndFetchBestVideo, inspectMp4Tracks } from "./src/mp4mux.js";
 import { sha256, evidenceFiles } from "./src/evidence.js";
+import { parseUrlListInput, resolveUrlList, sharedDiscoveryCache } from "./src/urllist.js";
+import { selectDualCodecPair } from "./src/dualcodec.js";
+import { JobStore, computeUrlListKey } from "./src/jobstore.js";
+import { AdaptiveConcurrency, JobController, ThroughputMonitor, runPipelinedBatches } from "./src/batch_engine.js";
+import {
+  DEFAULT_HOST_URL,
+  checkHostHealth,
+  estimateMediaBytes,
+  filterManualSelection,
+  markItemFailedOnHost,
+  registerJobWithHost,
+  setHostJobStatus,
+  writeFileToHost,
+} from "./src/host_client.js";
 import {
   resolveUser,
   paginateFeed,
@@ -27,6 +41,7 @@ import {
   getHighlightsTray,
   getCollections,
   paginateSaved,
+  findUnassignedSavedPosts,
   paginateTagged,
   getReels,
   paginateFriends,
@@ -44,6 +59,7 @@ let lastBlobUrl = null;
 const chatParts = new Map(); // jobId -> chats received so far
 const pickCache = new Map(); // "user:mode" -> Map(shortcode -> item), from the picker's listing
 const listStops = new Set(); // listing jobs the picker asked to stop
+const jobControllers = new Map(); // jobId -> JobController (Pause / Resume / Cancel)
 
 /* ===== messaging ===== */
 
@@ -99,6 +115,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     listStops.add(msg.jobId);
   } else if (msg.type === "RUN_CHECK") {
     runCheck(msg.jobId);
+  } else if (msg.type === "PAUSE_EXPORT" && msg.jobId) {
+    jobControllers.get(msg.jobId)?.pause();
+    setHostJobStatus(msg.jobId, "paused");
+  } else if (msg.type === "RESUME_EXPORT" && msg.jobId) {
+    jobControllers.get(msg.jobId)?.resume();
+    setHostJobStatus(msg.jobId, "running");
+  } else if (msg.type === "CANCEL_EXPORT" && msg.jobId) {
+    jobControllers.get(msg.jobId)?.cancel();
+    setHostJobStatus(msg.jobId, "cancelled");
   } else if (msg.type === "REVOKE" && msg.url) {
     if (msg.url === lastBlobUrl) lastBlobUrl = null;
     URL.revokeObjectURL(msg.url);
@@ -107,16 +132,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 /* ===== small utilities ===== */
 
-function nowStamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-");
+function nowStamp(d = new Date()) {
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
 }
 
-async function fetchBytes(url) {
+async function fetchBytes(url, maxRetries = 3) {
   // credentials omitted: CDN media is public and sending IG cookies to the
   // CDN can trigger 403s. Host permission still lets us read the body.
-  const res = await fetch(url, { credentials: "omit" });
-  if (!res.ok) throw new Error(`media ${res.status}`);
-  return new Uint8Array(await res.arrayBuffer());
+  let attempt = 0;
+  for (;;) {
+    try {
+      const res = await fetch(url, { credentials: "omit", signal: AbortSignal.timeout(30000) });
+      if (res.ok) return new Uint8Array(await res.arrayBuffer());
+      const retryable = res.status === 429 || res.status >= 500;
+      if (!retryable || attempt >= maxRetries) {
+        throw new Error(`media ${res.status}`);
+      }
+      const retryAfter = Number(res.headers?.get?.("retry-after") || 0);
+      const baseMs = retryAfter > 0 ? retryAfter * 1000 : 1000 * Math.pow(2, attempt);
+      const jitterMs = Math.random() * 500;
+      attempt++;
+      await new Promise((r) => setTimeout(r, baseMs + jitterMs));
+    } catch (err) {
+      if (attempt >= maxRetries || (err?.message && err.message.startsWith("media 4") && !err.message.startsWith("media 429"))) {
+        throw err;
+      }
+      attempt++;
+      await new Promise((r) => setTimeout(r, 800 * attempt + Math.random() * 400));
+    }
+  }
 }
 
 // Instagram's CDN serves most images as WebP even where the API implies JPEG,
@@ -165,45 +209,177 @@ async function fetchQueue(job, queue, label, sink) {
   const left = new Map();
   const bad = new Set();
   const saved = new Set();
+  const inFlight = new Set();
+  const postErrors = new Map();
   for (const q of queue) if (q.id) left.set(q.id, (left.get(q.id) || 0) + 1);
+
+  const controller = jobControllers.get(job.jobId) || new JobController();
+  jobControllers.set(job.jobId, controller);
+
+  const monitor = new ThroughputMonitor();
   let done = 0;
   let failed = 0;
+  let totalBytes = 0;
+  let lastProgressAt = 0;
+  const report = (force = false) => {
+    const now = performance.now();
+    if (force || done === total || now - lastProgressAt >= 1000) {
+      lastProgressAt = now;
+      const snap = monitor.snapshot();
+      const speedLabel = snap.aggregateMBps > 0 ? ` · ${snap.aggregateMBps.toFixed(2)} MB/s (${snap.totalMB.toFixed(1)} MB, ${snap.activeDownloads} active)` : "";
+      progress(job.jobId, controller.paused ? "paused" : "downloading", done, total, `Downloading ${done}/${total} ${label}${speedLabel}`);
+    }
+  };
+
+  const primaryItems = queue.filter((q) => !q.isThumb && !q.bytes);
+  const sideItems = queue.filter((q) => q.isThumb || q.bytes);
+
   progress(job.jobId, "downloading", 0, total, `Downloading ${total} ${label}…`);
-  await mapPool(queue, MEDIA_CONCURRENCY, async (q) => {
-    try {
-      let bytes = q.bytes || (await fetchMedia(job, q));
-      if (q.url) q.path = withRealExt(q.path, bytes);
-      if (job.options?.jpg && /\.(webp|png)$/.test(q.path)) {
-        bytes = await toJpg(bytes);
-        q.path = q.path.replace(/\.(webp|png)$/, ".jpg");
-      }
-      if (!(await sink.add(q.path, bytes, q.time))) throw new Error("not saved");
-      saved.add(q.path);
-    } catch (err) {
-      failed++;
-      bad.add(q.id);
-      log(job.jobId, `failed: ${q.path} (${err?.message || "error"})`);
-    } finally {
-      done++;
-      progress(job.jobId, "downloading", done, total);
-      if (q.id) {
-        left.set(q.id, left.get(q.id) - 1);
-        if (!left.get(q.id) && !bad.has(q.id)) sink.done(q.id);
+
+  if (primaryItems.length) {
+    const initConc = Math.max(1, Math.min(16, Number(job.options?.downloadConcurrency) || 6));
+    const maxConc = Math.max(initConc, Math.min(16, Number(job.options?.maxDownloadConcurrency) || 12));
+    await runPipelinedBatches({
+      items: primaryItems,
+      batchSize: Number(job.options?.batchSize) || 250,
+      initialConcurrency: initConc,
+      maxConcurrency: maxConc,
+      writeConcurrency: 4,
+      maxPendingWrites: 16,
+      controller,
+      adaptive: new AdaptiveConcurrency({ initial: initConc, min: 2, max: maxConc, windowSize: 10 }),
+      fetchAndVerify: async (q) => {
+        if (inFlight.has(q.path)) return null;
+        inFlight.add(q.path);
+        monitor.startDownload();
+        const tXfer0 = performance.now();
+        let bytes;
+        let transferMs = 0;
+        try {
+          bytes = await fetchMedia(job, q);
+          transferMs = +(performance.now() - tXfer0).toFixed(2);
+          monitor.recordDownload(bytes.byteLength, transferMs);
+          report();
+        } catch (err) {
+          monitor.recordFailure();
+          report();
+          throw err;
+        }
+        if (q.url) q.path = withRealExt(q.path, bytes);
+        if (job.options?.jpg && /\.(webp|png)$/.test(q.path)) {
+          bytes = await toJpg(bytes);
+          q.path = q.path.replace(/\.(webp|png)$/, ".jpg");
+        }
+        let verifyMs = 0;
+        if (/\.mp4$/i.test(q.path)) {
+          const tVer0 = performance.now();
+          const info = inspectMp4Tracks(bytes);
+          verifyMs = +(performance.now() - tVer0).toFixed(2);
+          if (!info.valid || !info.hasVideo || (q.hasAudio !== false && !info.hasAudio)) {
+            throw new Error(`Verification failed (valid=${info.valid}, video=${info.hasVideo}, audio=${info.hasAudio})`);
+          }
+          q.verified = { ...q.verified, ...info, fileSize: bytes.length };
+        } else {
+          q.verified = { valid: bytes.length > 0, fileSize: bytes.length };
+        }
+        const tSha0 = performance.now();
+        q.sha256 = await sha256(bytes);
+        const sha256Ms = +(performance.now() - tSha0).toFixed(2);
+        totalBytes += bytes.length;
+        q.timings = { transfer_ms: transferMs, verify_ms: verifyMs, sha256_ms: sha256Ms };
+        return bytes;
+      },
+      writeToDisk: async (q, bytes) => {
+        if (!bytes) return;
+        try {
+          if (!(await sink.add(q.path, bytes, q.time, q.sha256))) throw new Error("not saved");
+          saved.add(q.path);
+        } finally {
+          inFlight.delete(q.path);
+          done++;
+          report();
+          if (q.id) {
+            left.set(q.id, left.get(q.id) - 1);
+            if (!left.get(q.id) && !bad.has(q.id)) sink.done(q.id);
+          }
+        }
+      },
+      onProgress: ({ failed: f }) => {
+        // Track errors from network stage and keep progress moving on deleted/failed Reels
+        if (f > failed) {
+          done += f - failed;
+          failed = f;
+          report();
+        }
+      },
+    });
+  }
+
+  // Reconcile any primary items that failed before reaching writeToDisk
+  for (const q of primaryItems) {
+    if (!saved.has(q.path)) {
+      inFlight.delete(q.path);
+      if (!bad.has(q.id)) {
+        bad.add(q.id);
+        if (q.id && !postErrors.has(q.id)) postErrors.set(q.id, "Download or verification failed");
       }
     }
-  });
-  return { failed, total, saved };
+  }
+  failed = primaryItems.filter((q) => !saved.has(q.path)).length;
+
+  // Independent side lane for thumbnails and captions so they never starve MP4 workers
+  if (sideItems.length && !controller.cancelled) {
+    await mapPool(sideItems, 4, async (q) => {
+      if (controller.cancelled) return;
+      await controller.waitIfPaused();
+      if (controller.cancelled) return;
+      try {
+        const bytes = q.bytes || (await fetchMedia(job, q));
+        if (q.url) q.path = withRealExt(q.path, bytes);
+        if (!q.bytes) totalBytes += bytes.length;
+        if (!(await sink.add(q.path, bytes, q.time))) throw new Error("not saved");
+        saved.add(q.path);
+      } catch (err) {
+        failed++;
+        bad.add(q.id);
+        log(job.jobId, `failed: ${q.path} (${err?.message || "error"})`);
+      } finally {
+        done++;
+        report();
+        if (q.id) {
+          left.set(q.id, left.get(q.id) - 1);
+          if (!left.get(q.id) && !bad.has(q.id)) sink.done(q.id);
+        }
+      }
+    });
+  }
+
+  report(true);
+  jobControllers.delete(job.jobId);
+  return { failed, total, saved, postErrors, totalBytes, cancelled: controller.cancelled };
 }
 
 // A video at its best: Instagram's separate DASH video and audio joined into
-// one MP4 when that beats the ordinary file; the ordinary file otherwise, or
-// if anything about the DASH pair goes wrong.
+// one MP4 when that meets or beats the ordinary file; verified progressive
+// stream otherwise; never silently returns a video-only MP4 when audio is expected.
 async function fetchMedia(job, q) {
-  if (q.dash && job.options?.bestVideo !== false) {
-    try {
-      const [video, audio] = await Promise.all([fetchBytes(q.dash.video), q.dash.audio ? fetchBytes(q.dash.audio) : null]);
-      return audio ? muxDash(video, audio) : video;
-    } catch {}
+  if (q.isVideo || q.dash || q.progressiveCandidates) {
+    return selectAndFetchBestVideo(
+      {
+        url: q.url,
+        progressiveCandidates: q.progressiveCandidates,
+        dash: q.dash,
+        dashFallback: q.dashFallback,
+        requireAudio: q.hasAudio !== false,
+        bestVideo: job.options?.bestVideo !== false,
+        strictQuality: q.strictQuality === true,
+        allowQualityDowngrade: q.allowQualityDowngrade === true,
+        onVerified: (info) => {
+          q.verified = info;
+        },
+      },
+      fetchBytes
+    );
   }
   return fetchBytes(q.url);
 }
@@ -265,14 +441,40 @@ function skipSeen(job, items, idOf = (ex) => ex.shortcode) {
 // A ZIP is built in memory and capped at 4 GB. Folder mode hands each file to
 // chrome.downloads as soon as it's fetched, into Downloads/Instagram/<root>/,
 // so there's no size limit and a stopped export keeps what it saved.
-function makeSink(job, root = "", username = "") {
+function makeDirectDiskSink(job, hostUrl, itemKeyMap) {
+  return {
+    folder: true,
+    directToDisk: true,
+    entries: [],
+    name: (ex, index) => fileBase(job.options?.pattern, { folder: true, username: ex.owner || "", takenAt: ex.takenAt, code: ex.shortcode, index }),
+    async add(path, bytes, _time, precomputedSha = "") {
+      const itemKey = itemKeyMap.get(path);
+      if (!itemKey) return false;
+      const expectedSha = precomputedSha || (await sha256(bytes));
+      await writeFileToHost(itemKey, bytes, { expectedSha256: expectedSha, hostUrl });
+      return true;
+    },
+    done() {},
+    async finish(_zipName, summary) {
+      logs.delete(job.jobId);
+      lastPhase.delete(job.jobId);
+      await setHostJobStatus(job.jobId, "completed", hostUrl);
+      send({ type: "EXPORT_DONE", jobId: job.jobId, filename: "Instagram_Archive/ (Direct-to-Disk)", summary: { ...summary, skipped: job.skipped || 0 } });
+    },
+  };
+}
+
+function makeSink(job, root = "", username = "", zipTopDir = "") {
   const folder = !!job.options?.folder;
   const evidence = !!job.options?.evidence;
   const hashed = []; // [{ path, size, sha256 }] in evidence mode
   const entries = [];
   const ids = [];
   const stamp = nowStamp();
+  const zipPath = (p) => (zipTopDir ? `${zipTopDir}/${p}` : p);
   const remember = (list) => job.seenKey && list.length && send({ type: "REMEMBER", key: job.seenKey, ids: list });
+  let zipBytes = 0;
+  const MAX_SAFE_ZIP_BYTES = 2.5 * 1024 * 1024 * 1024; // Avoid silent Chrome renderer OOM crash around ~3-4 GB
   return {
     folder,
     entries,
@@ -281,7 +483,13 @@ function makeSink(job, root = "", username = "") {
       // Each run's index gets its own name, so repeat runs into one folder keep theirs.
       const perRun = !folder ? path : path === "index.json" ? `index_${stamp}.json` : path === "index.html" && !root.startsWith("chats/") ? `gallery_${stamp}.html` : path;
       if (evidence) hashed.push({ path: perRun, size: bytes.length, sha256: await sha256(bytes) });
-      if (!folder) return entries.push({ path, bytes, date: time ? new Date(time * 1000) : undefined }) > 0;
+      if (!folder) {
+        zipBytes += bytes.byteLength || bytes.length || 0;
+        if (zipBytes > MAX_SAFE_ZIP_BYTES) {
+          throw new IGError("In-memory ZIP reached safe 2.5 GB browser limit. Enable 'Direct-to-Disk SQLite archive' (with kept_host.py) or 'Save as files in a folder' to avoid disappearing exports.", 0);
+        }
+        return entries.push({ path: zipPath(path), bytes, date: time ? new Date(time * 1000) : undefined }) > 0;
+      }
       return saveToFolder(`Instagram/${root}/${perRun}`, bytes, job.jobId);
     },
     // In folder mode each finished item is remembered as it lands, so running
@@ -297,14 +505,14 @@ function makeSink(job, root = "", username = "") {
         const ev = await evidenceFiles(hashed, await evidenceContext(job, summary), logs.get(job.jobId) || []);
         for (const f of ev.files) {
           const bytes = textEncoder.encode(f.text);
-          if (!folder) entries.push({ path: f.path, bytes });
+          if (!folder) entries.push({ path: zipPath(f.path), bytes });
           else await saveToFolder(`Instagram/${root}/${f.path.replace("evidence/", `evidence_${stamp}/`)}`, bytes, job.jobId);
         }
         summary.fingerprint = ev.fingerprint;
       }
       logs.delete(job.jobId);
       lastPhase.delete(job.jobId);
-      if (!folder) return finishBlob(job, createZip(entries), zipName, summary, job.seenKey ? { key: job.seenKey, ids } : null);
+      if (!folder) return finishBlob(job, createZipParts(entries).parts, zipName, summary, job.seenKey ? { key: job.seenKey, ids } : null);
       send({ type: "EXPORT_DONE", jobId: job.jobId, filename: `Downloads/Instagram/${root}/`, summary });
     },
   };
@@ -390,6 +598,7 @@ async function collectItems(jobId, pager, modeFilter, filter) {
   const fromTs = filter?.fromDate ? Math.floor(Date.parse(filter.fromDate + "T00:00:00") / 1000) : null;
   const toTs = filter?.toDate ? Math.floor(Date.parse(filter.toDate + "T23:59:59") / 1000) : null;
   const n = Math.max(1, filter?.n | 0);
+  const stopAt = String(filter?.stopAtShortcode || "").trim();
   let unpinned = 0;
 
   let stop = false;
@@ -398,6 +607,11 @@ async function collectItems(jobId, pager, modeFilter, filter) {
       const ex = extractMedia(raw);
       if (seen.has(ex.shortcode)) continue;
       seen.add(ex.shortcode);
+
+      if (stopAt && ex.shortcode === stopAt) {
+        stop = true;
+        break;
+      }
 
       if (filter?.type === "range") {
         if (fromTs && ex.takenAt && ex.takenAt < fromTs) {
@@ -495,7 +709,7 @@ async function exportArchive(job) {
     items: queue.map((q) => ({ file: q.path, taken_at: q.ex.takenAt, date: dateStr(q.ex.takenAt), kind: q.ex.kind })),
   }, null, 2)));
   progress(jobId, "zipping", null, null, sink.folder ? "Finishing…" : "Packaging ZIP…");
-  await sink.finish(`instagram_archived_stories_${nowStamp()}.zip`, { stories: total, failed });
+  await sink.finish(`Archived_Stories_${nowStamp()}.zip`, { stories: total, failed });
 }
 
 /* ===== followers and following ===== */
@@ -559,7 +773,7 @@ async function exportAudience(job, user) {
   }
   await add("summary.txt", lines.join("\r\n") + "\r\n");
   progress(jobId, "zipping", null, null, sink.folder ? "Finishing…" : "Packaging ZIP…");
-  await sink.finish(`instagram_${name}_followers_${nowStamp()}.zip`, summary);
+  await sink.finish(`${name}_Followers_${nowStamp()}.zip`, summary);
 }
 
 /* ===== picking before exporting ===== */
@@ -621,12 +835,21 @@ function planPostFiles(post, { imagesOnly = false } = {}) {
   for (const m of post.media) {
     if (m.isThumb) {
       if (imagesOnly) continue;
-      files.push({ name: `${pad(slot)}_thumb.jpg`, url: m.url });
+      files.push({ name: `${pad(slot)}_thumb.jpg`, url: m.url, isThumb: true });
       continue;
     }
     if (imagesOnly && m.isVideo) continue;
     slot++;
-    files.push({ name: `${pad(slot)}.${m.type}`, url: m.url, dash: m.dash });
+    files.push({
+      name: `${pad(slot)}.${m.type}`,
+      url: m.url,
+      dash: m.dash,
+      isVideo: m.isVideo,
+      progressiveCandidates: m.progressiveCandidates,
+      dashFallback: m.dashFallback,
+      hasAudio: m.hasAudio,
+      availableRenditions: m.availableRenditions,
+    });
   }
   return files;
 }
@@ -846,32 +1069,59 @@ async function exportSaved(job) {
   const which = job.options.collection || "all";
   progress(jobId, "resolving", null, null, "Loading your collections…");
   let targets = [{ id: "all", name: "All saved posts" }];
-  if (which !== "all") {
+  if (which === "unassigned") {
+    targets = [{ id: "unassigned", name: "Unassigned Posts" }];
+  } else if (which !== "all") {
     const cols = await getCollections();
     targets = which === "every" ? cols.filter((c) => !c.auto) : cols.filter((c) => c.id === which);
     if (!targets.length) throw new IGError(which === "every" ? "You have no collections yet." : "That collection wasn't found.", 0);
   }
   const several = targets.length > 1;
-  const label = several ? "collections" : sanitize(targets[0].name);
-  const sink = makeSink(job, `saved/${label}`);
+  const stamp = nowStamp();
+  const exportBase = savedExportName(which, targets[0]?.name, stamp);
+  const label = which === "all" ? "All_Saved_Posts" : which === "unassigned" ? "Unassigned_Posts" : several ? "collections" : (sanitize(targets[0].name) !== "untitled" ? sanitize(targets[0].name) : "Unknown_Collection");
+  const sink = makeSink(job, `saved/${label}`, "", exportBase);
   const groups = [];
   let skipped = 0;
-  for (const col of targets) {
-    progress(jobId, "enumerating", 0, null, `Loading ${col.name}…`);
-    const found = await collectItems(jobId, (onItems) => paginateSaved(col.id, onItems), () => true, job.options.filter);
+
+  if (which === "unassigned") {
+    const { unassignedItems } = await findUnassignedSavedPosts({
+      onProgress: (msg) => progress(jobId, "enumerating", 0, null, msg),
+    });
+    const filtered = byRange(unassignedItems, job.options.filter, (ex) => ex.takenAt);
     let items;
     try {
-      items = skipSeen(job, found);
+      items = skipSeen(job, filtered);
     } catch {
-      items = []; // all of this collection was saved before
-      job.skipped = found.length;
+      items = [];
+      skipped = filtered.length;
     }
-    skipped += job.skipped || 0;
-    groups.push({ col, items });
+    groups.push({ col: targets[0], items });
+  } else {
+    for (const col of targets) {
+      progress(jobId, "enumerating", 0, null, `Loading ${col.name}…`);
+      const found = await collectItems(jobId, (onItems) => paginateSaved(col.id, onItems), () => true, job.options.filter);
+      let items;
+      try {
+        items = skipSeen(job, found);
+      } catch {
+        items = []; // all of this collection was saved before
+        job.skipped = found.length;
+      }
+      skipped += job.skipped || 0;
+      groups.push({ col, items });
+    }
   }
   job.skipped = skipped;
   if (!groups.some((g) => g.items.length)) {
-    throw new IGError(skipped ? "Nothing new since your last export." : "No saved posts found for this selection.", 0);
+    throw new IGError(
+      skipped
+        ? "Nothing new since your last export."
+        : which === "unassigned"
+          ? "No unassigned saved posts found."
+          : "No saved posts found for this selection.",
+      0
+    );
   }
 
   const queue = [];
@@ -882,7 +1132,20 @@ async function exportSaved(job) {
       if (!files.length) return;
       const folder = `${several ? sanitize(col.name) + "/" : ""}${sink.name(ex, i + 1)}`;
       const item = { id: ex.shortcode, time: ex.takenAt };
-      for (const f of files) queue.push({ path: `${folder}/${f.name}`, url: f.url, dash: f.dash, file: f, ...item });
+      for (const f of files) {
+        queue.push({
+          path: `${folder}/${f.name}`,
+          url: f.url,
+          dash: f.dash,
+          isVideo: f.isVideo,
+          isThumb: !!f.isThumb,
+          progressiveCandidates: f.progressiveCandidates,
+          dashFallback: f.dashFallback,
+          hasAudio: f.hasAudio,
+          file: f,
+          ...item,
+        });
+      }
       if (ex.caption) queue.push({ path: `${folder}/caption.txt`, bytes: textEncoder.encode(ex.caption), ...item });
       posts.push({ ex, files, folder, collection: col.name });
     });
@@ -914,7 +1177,7 @@ async function exportSaved(job) {
   }, null, 2)));
 
   progress(jobId, "zipping", null, null, sink.folder ? "Finishing…" : "Packaging ZIP…");
-  await sink.finish(`instagram_saved_${label}_${nowStamp()}.zip`, { posts: posts.length, files: total, failed });
+  await sink.finish(`${exportBase}.zip`, { posts: posts.length, files: total, failed });
 }
 
 async function exportProfilePic(job, user) {
@@ -952,6 +1215,432 @@ async function exportSinglePost(job) {
   await sink.finish(`${base}.zip`, { files: total, failed });
 }
 
+async function exportUrlList(job) {
+  const { jobId } = job;
+  const { entries, invalid } = parseUrlListInput(job.options?.urlList || "");
+  if (!entries.length) {
+    throw new IGError(
+      invalid.length ? `No valid Instagram post/Reel URLs found (${invalid[0].error}).` : "Paste at least one Instagram post or Reel URL.",
+      0
+    );
+  }
+
+  const tTotal0 = performance.now();
+  const stamp = nowStamp();
+  const exportBase = `URL_List_${stamp}`;
+  const hostUrl = job.options?.hostUrl || DEFAULT_HOST_URL;
+  const hostOnline = job.options?.directToDisk ? (await checkHostHealth(hostUrl)).ok : false;
+  if (job.options?.directToDisk && !hostOnline) {
+    throw new IGError(`Direct-to-Disk host is offline (${hostUrl}). Start tools/kept/host/kept_host.py so large exports do not run in memory and disappear.`, 0);
+  }
+  const useDirectHost = !!job.options?.directToDisk && hostOnline;
+  const itemKeyMap = new Map();
+  const sink = useDirectHost
+    ? makeDirectDiskSink(job, hostUrl, itemKeyMap)
+    : makeSink(job, "url_list", "", exportBase);
+  const store = new JobStore(job.options?.jobKey || computeUrlListKey(entries));
+  await store.load();
+
+  const seenSet = Array.isArray(job.seen) && job.seen.length ? new Set(job.seen) : null;
+  const forceRedownload = job.options?.forceRedownload === true;
+  const statusMap = new Map(
+    Object.entries(store.state.posts || {}).map(([k, v]) => [k, v?.status || "pending"])
+  );
+  const selectedEntries = filterManualSelection(entries, {
+    startSeq: job.options?.startSeq,
+    endSeq: job.options?.endSeq,
+    selectedShortcodes: job.options?.selectedShortcodes,
+    retryFailedOnly: job.options?.retryFailedOnly === true,
+    statusMap,
+  });
+
+  let skipped = 0;
+  const pendingEntries = [];
+  for (const entry of selectedEntries) {
+    if (!forceRedownload && ((seenSet && seenSet.has(entry.shortcode)) || store.isCompleted(entry.shortcode))) {
+      skipped++;
+      continue;
+    }
+    pendingEntries.push(entry);
+  }
+
+  if (!pendingEntries.length) {
+    throw new IGError("All supplied URLs are already completed and verified.", 0);
+  }
+
+  const discoveryConcurrency = Math.max(1, Math.min(5, Number(job.options?.discoveryConcurrency) || 3));
+  const downloadConcurrency = Math.max(1, Math.min(MEDIA_CONCURRENCY, Number(job.options?.downloadConcurrency) || 5));
+  job.options = { ...job.options, downloadConcurrency };
+
+  const tDisc0 = performance.now();
+  progress(jobId, "enumerating", 0, pendingEntries.length, `Discovering ${pendingEntries.length} URL${pendingEntries.length === 1 ? "" : "s"} (concurrency ${discoveryConcurrency})…`);
+  const { resolved, failures, counters, telemetry } = await resolveUrlList(pendingEntries, {
+    concurrency: discoveryConcurrency,
+    cache: sharedDiscoveryCache,
+    shortcodeToIdFn: shortcodeToMediaId,
+    getMediaInfoFn: getMediaInfo,
+    extractFn: extractMedia,
+    onProgress: (done, total, code, c) =>
+      progress(
+        jobId,
+        "enumerating",
+        done,
+        total,
+        `Discovery: ${c.identified}/${c.parsed} identified · ${c.metadataRetrieved} metadata · ${c.readyForDownload} ready (${code})`
+      ),
+  });
+  const discoveryMs = +(performance.now() - tDisc0).toFixed(2);
+
+  for (const f of failures) {
+    await store.markFailed(
+      { shortcode: f.shortcode, url: f.url, account: f.account, archive_id: f.archive_id },
+      { status: f.status, error: f.error },
+      { persist: false }
+    );
+  }
+
+  const primaryQueue = [];
+  const thumbQueue = [];
+  const captionQueue = [];
+  const posts = [];
+  resolved.forEach(({ entry, ex }, i) => {
+    const files = planPostFiles(ex);
+    if (!files.length) {
+      failures.push({
+        shortcode: ex.shortcode,
+        url: entry.url,
+        account: entry.account || null,
+        archive_id: entry.archive_id || null,
+        status: "unavailable",
+        error: "No downloadable media streams found.",
+      });
+      return;
+    }
+    const folder = sink.name(ex, i + 1);
+    const item = { id: ex.shortcode, time: ex.takenAt };
+    const queueItems = [];
+    for (const f of files) {
+      const qi = {
+        path: `${folder}/${f.name}`,
+        url: f.url,
+        dash: f.dash,
+        isVideo: f.isVideo,
+        isThumb: !!f.isThumb,
+        progressiveCandidates: f.progressiveCandidates,
+        dashFallback: f.dashFallback,
+        hasAudio: f.hasAudio,
+        strictQuality: job.options?.strictQuality !== false,
+        allowQualityDowngrade: job.options?.allowQualityDowngrade === true,
+        file: f,
+        ...item,
+      };
+      if (f.isThumb) thumbQueue.push(qi);
+      else primaryQueue.push(qi);
+      queueItems.push(qi);
+    }
+    if (ex.caption) captionQueue.push({ path: `${folder}/caption.txt`, bytes: textEncoder.encode(ex.caption), ...item });
+    posts.push({ entry, ex, files, folder, queueItems });
+  });
+  // Prioritise primary video/image streams ahead of thumbnails so thumbnails never starve video worker slots.
+  const queue = [...primaryQueue, ...thumbQueue, ...captionQueue];
+  job.skipped = skipped;
+
+  if (useDirectHost && posts.length) {
+    const regItems = [];
+    for (const p of posts) {
+      let slot = 0;
+      for (const qi of p.queueItems) {
+        const fileRole = qi.isThumb ? "thumb" : "primary";
+        if (fileRole === "primary") slot++;
+        const acct = p.entry.account || job.options?.accountId || "Account_1";
+        const ext = qi.path.split(".").pop() || "mp4";
+        const key = `${acct}:${p.ex.shortcode}:${fileRole}:${Math.max(1, slot)}`;
+        itemKeyMap.set(qi.path, key);
+        regItems.push({
+          shortcode: p.ex.shortcode,
+          archive_id: p.entry.archive_id || null,
+          seq_num: p.entry.seq_num || 0,
+          creator: p.ex.owner || null,
+          saved_at_raw: p.entry.saved_at_raw || null,
+          account_id: acct,
+          original_url: p.entry.url,
+          media_type: p.ex.kind === "image" ? "image" : "video",
+          file_role: fileRole,
+          slot: Math.max(1, slot),
+          ext,
+          expected_size: estimateMediaBytes(qi.dash || qi.progressiveCandidates?.[0], 0),
+          rendition: qi.dash || qi.progressiveCandidates?.[0] || null,
+        });
+      }
+    }
+    const regRes = await registerJobWithHost(
+      {
+        job_id: jobId,
+        account_id: job.options?.accountId || posts[0]?.entry?.account || "Account_1",
+        mode: "urlList",
+        discovery_ms: discoveryMs,
+        force_redownload: forceRedownload,
+        items: regItems,
+      },
+      hostUrl
+    );
+    if (regRes?.pending_keys) {
+      const pendingSet = new Set(regRes.pending_keys);
+      const filtered = queue.filter((qi) => !itemKeyMap.has(qi.path) || pendingSet.has(itemKeyMap.get(qi.path)));
+      queue.length = 0;
+      queue.push(...filtered);
+      job.skipped += regRes.skipped_completed || 0;
+    }
+  }
+
+  const tXfer0 = performance.now();
+  const { failed, total, saved, postErrors, totalBytes } = posts.length
+    ? await fetchQueue(job, queue, "files", sink)
+    : { failed: 0, total: 0, saved: new Set(), postErrors: new Map(), totalBytes: 0 };
+  const mediaTransferMs = +(performance.now() - tXfer0).toFixed(2);
+  for (const q of queue) if (q.file) q.file.name = q.path.slice(q.path.lastIndexOf("/") + 1);
+
+  const tStore0 = performance.now();
+  const postRecords = [];
+  for (const p of posts) {
+    const mediaPaths = p.files.map((f) => `${p.folder}/${f.name}`);
+    const allSaved = mediaPaths.every((mp) => saved.has(mp));
+    const primaryVideoItem = p.queueItems.find((qi) => qi.isVideo) || p.queueItems[0];
+    const verification = primaryVideoItem?.verified || null;
+    const primarySha = primaryVideoItem?.sha256 || null;
+    const availableRenditions = p.files.find((f) => Array.isArray(f.availableRenditions))?.availableRenditions || [];
+
+    if (allSaved) {
+      await store.markCompleted(
+        p.entry,
+        {
+          sha256: primarySha,
+          fileSize: verification?.fileSize || 0,
+          verification,
+          files: p.files.map((f) => f.name),
+        },
+        { persist: false }
+      );
+    } else {
+      await store.markFailed(
+        p.entry,
+        {
+          status: "failed",
+          error: postErrors.get(p.ex.shortcode) || "Download or verification failed",
+        },
+        { persist: false }
+      );
+    }
+
+    const stored = store.state.posts[p.ex.shortcode];
+    postRecords.push({
+      archive_id: p.entry.archive_id || null,
+      account: p.entry.account || null,
+      saved_at_raw: p.entry.saved_at_raw || null,
+      folder: p.folder,
+      author: p.ex.owner,
+      shortcode: p.ex.shortcode,
+      url: p.entry.url,
+      taken_at: p.ex.takenAt,
+      date: dateStr(p.ex.takenAt),
+      kind: p.ex.kind,
+      caption: p.ex.caption,
+      files: p.files.map((f) => f.name),
+      sha256: primarySha,
+      verification,
+      timings: primaryVideoItem?.timings || null,
+      available_renditions: availableRenditions.map((r) => ({
+        source: r.source,
+        width: r.width,
+        height: r.height,
+        bandwidth: r.bandwidth,
+        codecs: r.codecs,
+        fps: r.fps,
+        mime: r.mime,
+      })),
+      retry_count: stored?.retryCount || 0,
+      status: allSaved ? "completed" : "failed",
+    });
+  }
+  if (!useDirectHost || failed > 0 || postErrors.size > 0) await store.save();
+  const storeMs = +(performance.now() - tStore0).toFixed(2);
+
+  if (posts.length) {
+    await addGallery(
+      sink,
+      "you",
+      "URL list (PoC)",
+      posts.map((p) => galleryItem(p.ex, p.files.map((f) => `${p.folder}/${f.name}`), saved, p.entry.url))
+    );
+  }
+  const effectiveMbS = mediaTransferMs > 0 ? +((totalBytes / (1024 * 1024)) / (mediaTransferMs / 1000)).toFixed(3) : 0;
+  await sink.add(
+    "index.json",
+    textEncoder.encode(
+      JSON.stringify(
+        {
+          type: "url_list",
+          exported_at: stamp,
+          discovery_concurrency: discoveryConcurrency,
+          download_concurrency: downloadConcurrency,
+          discovery_counters: counters,
+          discovery_telemetry: telemetry,
+          timings: {
+            discovery_ms: discoveryMs,
+            media_transfer_ms: mediaTransferMs,
+            store_ms: storeMs,
+            total_before_zip_ms: +(performance.now() - tTotal0).toFixed(2),
+            total_bytes: totalBytes,
+            effective_mb_s: effectiveMbS,
+          },
+          skipped_completed_count: skipped,
+          requested_count: entries.length + invalid.length,
+          completed_count: postRecords.filter((r) => r.status === "completed").length,
+          failed_count: postRecords.filter((r) => r.status !== "completed").length + failures.length + invalid.length,
+          posts: postRecords,
+          failures: [...failures, ...invalid.map((inv) => ({ url: inv.url, status: "invalid", error: inv.error }))],
+        },
+        null,
+        2
+      )
+    )
+  );
+
+  progress(jobId, "zipping", null, null, sink.folder ? "Finishing…" : "Packaging ZIP…");
+  await sink.finish(`${exportBase}.zip`, {
+    posts: postRecords.length,
+    files: total,
+    failed: failed + failures.length + invalid.length,
+  });
+}
+
+async function exportDualCodecValidation(job) {
+  const { jobId } = job;
+  const { entries, invalid } = parseUrlListInput(job.options?.urlList || "", { allowBareShortcodes: true });
+  if (!entries.length) {
+    throw new IGError("Paste at least one Instagram Reel URL or shortcode.", 0);
+  }
+
+  const stamp = nowStamp();
+  const exportBase = `Codec_Test_${stamp}`;
+  const sink = makeSink(job, "dual_codec_validation", "", exportBase);
+
+  progress(jobId, "enumerating", 0, entries.length, `Discovering ${entries.length} Reel(s) for dual-codec validation…`);
+  const { resolved, failures } = await resolveUrlList(entries, {
+    concurrency: 3,
+    cache: new Map(),
+    shortcodeToIdFn: shortcodeToMediaId,
+    getMediaInfoFn: getMediaInfo,
+    extractFn: extractMedia,
+    onProgress: (done, total, code) => progress(jobId, "enumerating", done, total, `Resolved ${done}/${total}: ${code}`),
+  });
+
+  const pairs = [];
+  const skipped = [];
+  for (const { entry, ex } of resolved) {
+    const primaryVideo = ex.media?.find((m) => m.isVideo);
+    const pick = selectDualCodecPair(primaryVideo);
+    if (!pick.ok) {
+      skipped.push({ shortcode: entry.shortcode, url: entry.url, reason: pick.reason });
+      continue;
+    }
+    const { width, height, progressive, dashVideo, dashAudio } = pick.pair;
+    const base = entry.shortcode;
+    const h264Path = `${base}/${base}_H264.mp4`;
+    const vp9Path = `${base}/${base}_VP9.mp4`;
+
+    const h264Item = {
+      path: h264Path,
+      url: progressive.url,
+      isVideo: true,
+      progressiveCandidates: [progressive],
+      hasAudio: primaryVideo.hasAudio,
+      strictQuality: true,
+      id: `${base}_h264`,
+      time: ex.takenAt,
+    };
+    const vp9Item = {
+      path: vp9Path,
+      url: dashVideo.url,
+      isVideo: true,
+      dash: { video: dashVideo.url, audio: dashAudio?.url || null, height: dashVideo.height },
+      progressiveCandidates: [],
+      hasAudio: primaryVideo.hasAudio,
+      strictQuality: true,
+      id: `${base}_vp9`,
+      time: ex.takenAt,
+    };
+    pairs.push({ entry, ex, pair: pick.pair, width, height, h264Item, vp9Item });
+  }
+
+  const queue = [];
+  for (const p of pairs) queue.push(p.vp9Item, p.h264Item);
+  const { failed, total, saved, postErrors } = queue.length
+    ? await fetchQueue(job, queue, "codec streams", sink)
+    : { failed: 0, total: 0, saved: new Set(), postErrors: new Map() };
+
+  const manifestPairs = pairs.map((p) => {
+    const h264Ok = saved.has(p.h264Item.path);
+    const vp9Ok = saved.has(p.vp9Item.path);
+    const hv = p.h264Item.verified || null;
+    const vv = p.vp9Item.verified || null;
+    return {
+      shortcode: p.entry.shortcode,
+      url: p.entry.url,
+      target_resolution: `${p.width}x${p.height}`,
+      status: h264Ok && vp9Ok ? "completed" : "failed",
+      h264: {
+        file: p.h264Item.path,
+        ok: h264Ok,
+        sha256: p.h264Item.sha256 || null,
+        source_bandwidth_bps: p.pair.progressive.bandwidth || 0,
+        verified: hv,
+        error: h264Ok ? null : (postErrors.get(p.h264Item.id) || "Download or verification failed"),
+      },
+      vp9: {
+        file: p.vp9Item.path,
+        ok: vp9Ok,
+        sha256: p.vp9Item.sha256 || null,
+        source_bandwidth_bps: p.pair.dashVideo.bandwidth || 0,
+        source_fps: p.pair.dashVideo.fps || 0,
+        source_codecs: p.pair.dashVideo.codecs || "",
+        audio_bandwidth_bps: p.pair.dashAudio?.bandwidth || 0,
+        audio_codecs: p.pair.dashAudio?.codecs || "",
+        verified: vv,
+        error: vp9Ok ? null : (postErrors.get(p.vp9Item.id) || "Download or verification failed"),
+      },
+    };
+  });
+
+  await sink.add(
+    "manifest.json",
+    textEncoder.encode(
+      JSON.stringify(
+        {
+          type: "dual_codec_validation",
+          exported_at: stamp,
+          requested_count: entries.length + invalid.length,
+          completed_pairs: manifestPairs.filter((p) => p.status === "completed").length,
+          failed_pairs: manifestPairs.filter((p) => p.status !== "completed").length,
+          skipped_count: skipped.length,
+          pairs: manifestPairs,
+          skipped,
+          failures: [...failures, ...invalid.map((inv) => ({ url: inv.url, status: "invalid", error: inv.error }))],
+        },
+        null,
+        2
+      )
+    )
+  );
+
+  progress(jobId, "zipping", null, null, sink.folder ? "Finishing…" : "Packaging validation ZIP…");
+  await sink.finish(`${exportBase}.zip`, {
+    posts: manifestPairs.length,
+    files: total,
+    failed: failed + failures.length + invalid.length,
+  });
+}
+
 /* ===== finalize ===== */
 
 // Without a type Chrome sniffs the blob and may swap the extension (.zip → .txt).
@@ -961,13 +1650,14 @@ const MIME = {
 };
 
 // `remember` ({ key, ids }) is stored once the download is accepted, for "only new".
-function finishBlob(job, bytes, filename, summary, remember = null) {
+function finishBlob(job, bytesOrParts, filename, summary, remember = null) {
   if (lastBlobUrl) {
     URL.revokeObjectURL(lastBlobUrl);
     lastBlobUrl = null;
   }
   const type = MIME[filename.split(".").pop()] || "application/octet-stream";
-  const url = URL.createObjectURL(new Blob([bytes], { type }));
+  const parts = Array.isArray(bytesOrParts) ? bytesOrParts : [bytesOrParts];
+  const url = URL.createObjectURL(new Blob(parts, { type }));
   lastBlobUrl = url;
   send({ type: "EXPORT_DOWNLOAD_URL", jobId: job.jobId, url, filename, summary, remember });
 }
@@ -994,6 +1684,14 @@ async function runExport(job) {
     }
     if (mode === "saved") {
       await exportSaved(job);
+      return;
+    }
+    if (mode === "urlList") {
+      await exportUrlList(job);
+      return;
+    }
+    if (mode === "dualCodecValidation") {
+      await exportDualCodecValidation(job);
       return;
     }
     if (mode === "archive") {
@@ -1113,7 +1811,7 @@ async function runChatExport(job) {
     for (const page of pages) await sink.add(page.path, page.bytes);
 
     const messages = chats.reduce((n, c) => n + c.messages.length, 0);
-    await sink.finish(`instagram_${name}.zip`, { chats: chats.length, messages, media: plan.length, failed });
+    await sink.finish(`${name}.zip`, { chats: chats.length, messages, media: plan.length, failed });
   } catch (err) {
     send({ type: "EXPORT_ERROR", jobId, error: err?.message || "Couldn't build the chat export." });
   }

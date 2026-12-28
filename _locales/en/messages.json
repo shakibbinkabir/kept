@@ -122,6 +122,15 @@
   "modeSaved": {
     "message": "My saved posts and collections"
   },
+  "modeUrlList": {
+    "message": "URL list (PoC)"
+  },
+  "modeDualCodec": {
+    "message": "Dual-codec validation (VP9 + H.264)"
+  },
+  "urlListLabel": {
+    "message": "Post / Reel URLs or PoC manifest JSON"
+  },
   "modeArchive": {
     "message": "My archived stories"
   },
@@ -136,6 +145,9 @@
   },
   "savedAll": {
     "message": "All saved posts"
+  },
+  "savedUnassigned": {
+    "message": "Unassigned posts"
   },
   "savedEvery": {
     "message": "Every collection, each in its own folder"
@@ -438,6 +450,75 @@
   },
   "actSavedAll": {
     "message": "Export your saved posts"
+  },
+  "actSavedUnassigned": {
+    "message": "Export unassigned posts"
+  },
+  "actUrlList": {
+    "message": "Export URL list"
+  },
+  "actDualCodec": {
+    "message": "Export dual-codec pairs"
+  },
+  "pause": {
+    "message": "Pause"
+  },
+  "resume": {
+    "message": "Resume"
+  },
+  "cancel": {
+    "message": "Cancel"
+  },
+  "paused": {
+    "message": "Paused"
+  },
+  "pausedHint": {
+    "message": "Scheduling paused; finishing active writes"
+  },
+  "resuming": {
+    "message": "Resuming"
+  },
+  "cancelling": {
+    "message": "Cancelling"
+  },
+  "cancellingHint": {
+    "message": "Saving completed files…"
+  },
+  "optDirectToDisk": {
+    "message": "Direct-to-Disk SQLite archive (no mandatory ZIP)"
+  },
+  "hostDashTitle": {
+    "message": "Archive & Storage Dashboard"
+  },
+  "refreshDash": {
+    "message": "Refresh"
+  },
+  "optZipBtn": {
+    "message": "Create Optional ZIP"
+  },
+  "startSeq": {
+    "message": "Start #"
+  },
+  "endSeq": {
+    "message": "End #"
+  },
+  "selectedCodes": {
+    "message": "Specific shortcodes (optional)"
+  },
+  "optRetryFailed": {
+    "message": "Retry failed / interrupted items only"
+  },
+  "optForceRedownload": {
+    "message": "Force redownload selected completed files"
+  },
+  "previewSelection": {
+    "message": "Preview Count & Size"
+  },
+  "ledgerPrev": {
+    "message": "Prev"
+  },
+  "ledgerNext": {
+    "message": "Next"
   },
   "actSavedEvery": {
     "message": "Export every collection"

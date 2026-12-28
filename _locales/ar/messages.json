@@ -122,6 +122,15 @@
   "modeSaved": {
     "message": "منشوراتي ومجموعاتي المحفوظة"
   },
+  "modeUrlList": {
+    "message": "قائمة الروابط (تجريبي)"
+  },
+  "modeDualCodec": {
+    "message": "التحقق من الترميز المزدوج (VP9 + H.264)"
+  },
+  "urlListLabel": {
+    "message": "روابط المنشورات / الريلز أو بيان JSON"
+  },
   "modeArchive": {
     "message": "قصصي المؤرشفة"
   },
@@ -139,6 +148,9 @@
   },
   "savedEvery": {
     "message": "كل مجموعة في مجلدها الخاص"
+  },
+  "savedUnassigned": {
+    "message": "المنشورات غير المصنفة"
   },
   "export": {
     "message": "تصدير"
@@ -441,6 +453,75 @@
   },
   "actSavedEvery": {
     "message": "صدّر كل المجموعات"
+  },
+  "actSavedUnassigned": {
+    "message": "تصدير المنشورات غير المصنفة"
+  },
+  "actUrlList": {
+    "message": "تصدير قائمة الروابط"
+  },
+  "actDualCodec": {
+    "message": "تصدير أزواج الترميز المزدوج"
+  },
+  "pause": {
+    "message": "إيقاف مؤقت"
+  },
+  "resume": {
+    "message": "استئناف"
+  },
+  "cancel": {
+    "message": "إلغاء"
+  },
+  "paused": {
+    "message": "متوقف مؤقتاً"
+  },
+  "pausedHint": {
+    "message": "تم إيقاف الجدولة مؤقتاً؛ إنهاء الكتابة النشطة"
+  },
+  "resuming": {
+    "message": "استئناف"
+  },
+  "cancelling": {
+    "message": "جارٍ الإلغاء"
+  },
+  "cancellingHint": {
+    "message": "حفظ الملفات المكتملة…"
+  },
+  "optDirectToDisk": {
+    "message": "أرشيف SQLite مباشر على القرص (بدون ZIP إلزامي)"
+  },
+  "hostDashTitle": {
+    "message": "لوحة الأرشيف والتخزين"
+  },
+  "refreshDash": {
+    "message": "تحديث"
+  },
+  "optZipBtn": {
+    "message": "إنشاء ZIP اختياري"
+  },
+  "startSeq": {
+    "message": "البداية #"
+  },
+  "endSeq": {
+    "message": "النهاية #"
+  },
+  "selectedCodes": {
+    "message": "رموز محددة (اختياري)"
+  },
+  "optRetryFailed": {
+    "message": "إعادة محاولة العناصر الفاشلة / المتوقفة فقط"
+  },
+  "optForceRedownload": {
+    "message": "إعادة تنزيل الملفات المكتملة المحددة"
+  },
+  "previewSelection": {
+    "message": "معاينة العدد والحجم"
+  },
+  "ledgerPrev": {
+    "message": "السابق"
+  },
+  "ledgerNext": {
+    "message": "التالي"
   },
   "actSavedOne": {
     "message": "صدّر «$WHO$»",

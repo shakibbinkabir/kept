@@ -67,6 +67,29 @@ const els = {
   pCount: document.getElementById("pCount"),
   pCountLabel: document.getElementById("pCountLabel"),
   pProgress: document.getElementById("pProgress"),
+  pControls: document.getElementById("pControls"),
+  pPauseBtn: document.getElementById("pPauseBtn"),
+  pResumeBtn: document.getElementById("pResumeBtn"),
+  pCancelBtn: document.getElementById("pCancelBtn"),
+  optDirectToDisk: document.getElementById("optDirectToDisk"),
+  refreshDashBtn: document.getElementById("refreshDashBtn"),
+  hostDashBody: document.getElementById("hostDashBody"),
+  jobsListBody: document.getElementById("jobsListBody"),
+  optZipBtn: document.getElementById("optZipBtn"),
+  startSeqInput: document.getElementById("startSeqInput"),
+  endSeqInput: document.getElementById("endSeqInput"),
+  selectedCodesInput: document.getElementById("selectedCodesInput"),
+  optRetryFailed: document.getElementById("optRetryFailed"),
+  optForceRedownload: document.getElementById("optForceRedownload"),
+  previewSelectionBtn: document.getElementById("previewSelectionBtn"),
+  selectionPreviewText: document.getElementById("selectionPreviewText"),
+  ledgerSearchInput: document.getElementById("ledgerSearchInput"),
+  ledgerStatusFilter: document.getElementById("ledgerStatusFilter"),
+  ledgerMeta: document.getElementById("ledgerMeta"),
+  ledgerBody: document.getElementById("ledgerBody"),
+  ledgerPrevBtn: document.getElementById("ledgerPrevBtn"),
+  ledgerNextBtn: document.getElementById("ledgerNextBtn"),
+  ledgerPageLabel: document.getElementById("ledgerPageLabel"),
 
   // Report + "Check Instagram"
   errReportBtn: document.getElementById("errReportBtn"),
@@ -101,6 +124,8 @@ const els = {
   usernameField: document.getElementById("usernameField"),
   collectionField: document.getElementById("collectionField"),
   collectionSelect: document.getElementById("collectionSelect"),
+  urlListField: document.getElementById("urlListField"),
+  urlListInput: document.getElementById("urlListInput"),
 };
 
 const REPO = "https://github.com/shakibbinkabir/kept";
@@ -497,9 +522,11 @@ function updateMainAction() {
     : named ? (who ? tr(named[0], named[1], who) : tr(named[2], named[3]))
     : {
         post: tr("actPost", "Export this post"),
+        urlList: tr("actUrlList", "Export URL list"),
+        dualCodecValidation: tr("actDualCodec", "Export dual-codec pairs"),
         myaudience: tr("actMyAudience", "Export your followers and following"),
         archive: tr("actArchive", "Export your archived stories"),
-        saved: collection === "all" ? tr("actSavedAll", "Export your saved posts") : collection === "every" ? tr("actSavedEvery", "Export every collection") : tr("actSavedOne", "Export “$1”", els.collectionSelect.selectedOptions[0]?.textContent || "collection"),
+        saved: collection === "all" ? tr("actSavedAll", "Export your saved posts") : collection === "unassigned" ? tr("actSavedUnassigned", "Export unassigned posts") : collection === "every" ? tr("actSavedEvery", "Export every collection") : tr("actSavedOne", "Export “$1”", els.collectionSelect.selectedOptions[0]?.textContent || "collection"),
       }[mode];
   els.profileExportBtn.textContent = label || tr("export", "Export");
 }
@@ -528,8 +555,9 @@ function updateProfileHint() {
 function refreshProfileFields() {
   const mode = els.modeSelect.value;
   const isFeed = ["posts", "images", "reels", "saved", "tagged", "archive", "highlights"].includes(mode) && !(mode === "highlights" && state.profile.detectedHighlightId);
-  els.usernameField.hidden = mode === "saved" || mode === "archive" || mode === "myaudience";
+  els.usernameField.hidden = mode === "saved" || mode === "urlList" || mode === "dualCodecValidation" || mode === "archive" || mode === "myaudience";
   els.collectionField.hidden = mode !== "saved";
+  els.urlListField.hidden = mode !== "urlList" && mode !== "dualCodecValidation";
   if (mode === "saved") loadCollections();
   const filter = els.filterSelect.value;
   els.filterField.hidden = !isFeed;
@@ -603,6 +631,7 @@ function showProfileError(title, body) {
   els.pProgress.classList.remove("active");
   els.profileExportBtn.disabled = false;
   state.profile.running = false;
+  if (els.pControls) els.pControls.hidden = true;
   updateMainAction();
 }
 
@@ -644,7 +673,9 @@ function loadCollections() {
 function buildJobFromForm() {
   const mode = els.modeSelect.value;
   const username = els.usernameInput.value.trim().replace(/^@/, "");
-  const options = {};
+  const options = {
+    directToDisk: !!els.optDirectToDisk?.checked,
+  };
 
   if (mode === "post") {
     if (!state.profile.detectedShortcode) {
@@ -654,6 +685,18 @@ function buildJobFromForm() {
     options.shortcode = state.profile.detectedShortcode;
   } else if (mode === "saved") {
     options.collection = els.collectionSelect.value;
+  } else if (mode === "urlList" || mode === "dualCodecValidation") {
+    const rawList = (els.urlListInput.value || "").trim();
+    if (!rawList) {
+      showProfileError("Paste at least one Instagram post or Reel URL (or PoC manifest JSON).");
+      return null;
+    }
+    options.urlList = rawList;
+    if (els.startSeqInput?.value) options.startSeq = Number(els.startSeqInput.value);
+    if (els.endSeqInput?.value) options.endSeq = Number(els.endSeqInput.value);
+    if (els.selectedCodesInput?.value?.trim()) options.selectedShortcodes = els.selectedCodesInput.value.trim();
+    if (els.optRetryFailed?.checked) options.retryFailedOnly = true;
+    if (els.optForceRedownload?.checked) options.forceRedownload = true;
   } else if (mode === "archive" || mode === "myaudience") {
     // your own account: no username
   } else if (!username && !(mode === "highlights" && state.profile.detectedHighlightId)) {
@@ -678,6 +721,11 @@ function buildJobFromForm() {
         showProfileError("No dates", "Pick a From and/or To date for the range.");
         return null;
       }
+    }
+    const rawStop = document.getElementById("stopAtInput")?.value?.trim() || "";
+    if (rawStop) {
+      const m = rawStop.match(/\/(?:reel|p|tv)\/([A-Za-z0-9_-]+)/);
+      filter.stopAtShortcode = m ? m[1] : rawStop.replace(/[^A-Za-z0-9_-]/g, "");
     }
     options.filter = filter;
   }
@@ -712,6 +760,9 @@ function startProfileExport(job) {
   setProfileProgress({ indeterminate: true });
   els.pCount.textContent = "0";
   els.pCountLabel.textContent = "starting";
+  if (els.pControls) els.pControls.hidden = false;
+  if (els.pPauseBtn) els.pPauseBtn.hidden = false;
+  if (els.pResumeBtn) els.pResumeBtn.hidden = true;
 
   chrome.runtime.sendMessage(
     { type: "PROFILE_EXPORT", mode: job.mode, username: job.username, options: job.options },
@@ -759,7 +810,8 @@ function handleProfileMessage(msg) {
     } else if (msg.phase === "downloading") {
       const pct = msg.total ? Math.floor((msg.done / msg.total) * 100) : 0;
       if (!state.profile.dlStart || !msg.done) state.profile.dlStart = Date.now();
-      setProfilePhase("running", "Downloading", `${msg.done}/${msg.total}${timeLeft(state.profile.dlStart, msg.done, msg.total)}`);
+      const extra = msg.message ? ` · ${msg.message}` : "";
+      setProfilePhase("running", "Downloading", `${msg.done}/${msg.total}${timeLeft(state.profile.dlStart, msg.done, msg.total)}${extra}`);
       setProfileProgress({ indeterminate: false, pct });
       els.pCount.textContent = `${pct}%`;
       els.pCountLabel.textContent = "downloaded";
@@ -774,6 +826,7 @@ function handleProfileMessage(msg) {
 
   if (msg.type === "EXPORT_DONE") {
     state.profile.running = false;
+    if (els.pControls) els.pControls.hidden = true;
     clearError();
     setProfilePhase("success", tr("done", "Done"), msg.filename || "");
     setProfileProgress({ indeterminate: false, pct: 100 });
@@ -1361,6 +1414,138 @@ document.addEventListener("DOMContentLoaded", () => {
     const job = buildJobFromForm();
     if (job) startProfileExport(job);
   });
+  els.pPauseBtn?.addEventListener("click", () => {
+    if (!state.profile.jobId) return;
+    chrome.runtime.sendMessage({ target: "offscreen", type: "PAUSE_EXPORT", jobId: state.profile.jobId });
+    fetch("http://127.0.0.1:8765/jobs/pause", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: state.profile.jobId }),
+    }).catch(() => {});
+    els.pPauseBtn.hidden = true;
+    els.pResumeBtn.hidden = false;
+    setProfilePhase("running", tr("paused", "Paused"), tr("pausedHint", "Scheduling paused; finishing active writes"));
+  });
+  els.pResumeBtn?.addEventListener("click", () => {
+    if (!state.profile.jobId) return;
+    chrome.runtime.sendMessage({ target: "offscreen", type: "RESUME_EXPORT", jobId: state.profile.jobId });
+    els.pPauseBtn.hidden = false;
+    els.pResumeBtn.hidden = true;
+    setProfilePhase("running", tr("resuming", "Resuming"), "");
+  });
+  els.pCancelBtn?.addEventListener("click", () => {
+    if (!state.profile.jobId) return;
+    chrome.runtime.sendMessage({ target: "offscreen", type: "CANCEL_EXPORT", jobId: state.profile.jobId });
+    fetch("http://127.0.0.1:8765/jobs/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: state.profile.jobId }),
+    }).catch(() => {});
+    els.pControls.hidden = true;
+    setProfilePhase("running", tr("cancelling", "Cancelling"), tr("cancellingHint", "Saving completed files…"));
+  });
+  let ledgerPage = 1;
+  const refreshLedger = async () => {
+    if (!els.ledgerBody) return;
+    try {
+      const qs = new URLSearchParams({
+        q: els.ledgerSearchInput?.value?.trim() || "",
+        status: els.ledgerStatusFilter?.value || "",
+        page: String(ledgerPage),
+        page_size: "25",
+      });
+      const res = await fetch(`http://127.0.0.1:8765/ledger?${qs.toString()}`, { signal: AbortSignal.timeout(1200) });
+      if (!res.ok) throw new Error("offline");
+      const data = await res.json();
+      const lastStr = data.last_completed ? `#${data.last_completed.seq_num} ${data.last_completed.shortcode}` : "none";
+      const nextStr = data.next_pending ? `#${data.next_pending.seq_num} ${data.next_pending.shortcode}` : "none";
+      if (els.ledgerMeta) els.ledgerMeta.textContent = `Total: ${data.total} | Last completed: ${lastStr} | Next pending: ${nextStr}`;
+      if (els.ledgerPageLabel) els.ledgerPageLabel.textContent = `Page ${data.page}`;
+      els.ledgerBody.textContent = (data.items || [])
+        .map((it) => `#${it.seq_num} ${it.shortcode} (${it.archive_id || "-"}) [${it.media_type}] est=${it.expected_size || 0}B act=${it.actual_size || 0}B -> ${it.status}`)
+        .join("\n") || "No matching ledger entries.";
+    } catch {
+      if (els.ledgerBody) els.ledgerBody.textContent = "";
+    }
+  };
+
+  const refreshHostDashboard = async () => {
+    if (!els.hostDashBody) return;
+    try {
+      const res = await fetch("http://127.0.0.1:8765/dashboard", { signal: AbortSignal.timeout(1200) });
+      if (!res.ok) throw new Error("offline");
+      const d = await res.json();
+      const c = d.combined || {};
+      const warn = d.exceeds_free_space ? ` ⚠ LOW DISK (${d.disk_free_gb} GB free)` : ` · Free: ${d.disk_free_gb} GB`;
+      const acctLines = Object.entries(d.accounts || {}).map(
+        ([k, v]) => `${k}: ${v.completed_files}/${v.total_expected_files} (${v.actual_mb} MB, est total ${v.estimated_total_gb} GB)`
+      );
+      els.hostDashBody.textContent = `Combined: ${c.completed_files || 0}/${c.total_expected_files || 0} (${c.progress_pct || 0}%) · Actual: ${c.actual_mb || 0} MB (${c.actual_gb || 0} GB) · Est Remaining: ${c.estimated_remaining_gb || 0} GB · Unknown: ${c.unknown_size_count || 0}${warn}${acctLines.length ? " | " + acctLines.join(" | ") : ""}`;
+      if (els.jobsListBody) {
+        els.jobsListBody.innerHTML = "";
+        for (const j of (d.recent_jobs || []).slice(0, 5)) {
+          const row = document.createElement("div");
+          row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:4px;padding:2px 0;border-top:1px solid var(--border);";
+          const lbl = document.createElement("span");
+          lbl.textContent = `${j.account_id} · ${j.job_id.slice(0, 14)} · ${j.status} (${j.total_posts})`;
+          const btns = document.createElement("span");
+          btns.style.cssText = "display:flex;gap:3px;";
+          for (const [act, endpoint] of [["Resume", "/jobs/resume"], ["Retry", "/jobs/retry"]]) {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "btn-ghost";
+            b.textContent = act;
+            if (j.status === "cancelled") b.disabled = true;
+            b.onclick = async () => {
+              await fetch(`http://127.0.0.1:8765${endpoint}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ job_id: j.job_id }),
+              }).catch(() => {});
+              refreshHostDashboard();
+            };
+            btns.appendChild(b);
+          }
+          row.append(lbl, btns);
+          els.jobsListBody.appendChild(row);
+        }
+      }
+      refreshLedger();
+    } catch (err) {
+      const msg = err?.message || String(err || "unknown error");
+      els.hostDashBody.textContent = `Local host error: ${msg} (run tools/kept/host/kept_host.py for Direct-to-Disk)`;
+    }
+  };
+  els.refreshDashBtn?.addEventListener("click", refreshHostDashboard);
+  els.ledgerSearchInput?.addEventListener("input", () => { ledgerPage = 1; refreshLedger(); });
+  els.ledgerStatusFilter?.addEventListener("change", () => { ledgerPage = 1; refreshLedger(); });
+  els.ledgerPrevBtn?.addEventListener("click", () => { if (ledgerPage > 1) { ledgerPage--; refreshLedger(); } });
+  els.ledgerNextBtn?.addEventListener("click", () => { ledgerPage++; refreshLedger(); });
+  els.previewSelectionBtn?.addEventListener("click", () => {
+    const raw = (els.urlListInput?.value || "").trim();
+    if (!raw || !els.selectionPreviewText) return;
+    const lines = raw.startsWith("{") || raw.startsWith("[")
+      ? (JSON.parse(raw).items || JSON.parse(raw))
+      : raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const start = Math.max(1, Number(els.startSeqInput?.value) || 1);
+    const end = Number(els.endSeqInput?.value) || lines.length;
+    const count = Math.max(0, Math.min(lines.length, end) - start + 1);
+    els.selectionPreviewText.textContent = `Selected: ${count} item(s) (#${start}–#${Math.min(lines.length, end)})`;
+  });
+  els.optZipBtn?.addEventListener("click", async () => {
+    try {
+      const res = await fetch("http://127.0.0.1:8765/zip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ zip_name: `Kept_Archive_${new Date().toISOString().slice(0, 10)}` }),
+      });
+      const data = await res.json();
+      if (els.hostDashBody) els.hostDashBody.textContent = data.ok ? `ZIP created: ${data.zip_path} (${data.files_included} files)` : `ZIP error: ${data.error}`;
+    } catch {
+      if (els.hostDashBody) els.hostDashBody.textContent = "Local host offline; cannot create optional ZIP.";
+    }
+  });
+  refreshHostDashboard();
 
   // Progress / completion / error from the offscreen worker (relayed broadcast).
   chrome.runtime.onMessage.addListener((message) => {

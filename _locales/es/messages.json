@@ -122,6 +122,15 @@
   "modeSaved": {
     "message": "Mis publicaciones y colecciones guardadas"
   },
+  "modeUrlList": {
+    "message": "Lista de URLs (PoC)"
+  },
+  "modeDualCodec": {
+    "message": "Validación de doble códec (VP9 + H.264)"
+  },
+  "urlListLabel": {
+    "message": "URLs de publicaciones / Reels o JSON de manifiesto"
+  },
   "modeArchive": {
     "message": "Mis historias archivadas"
   },
@@ -139,6 +148,9 @@
   },
   "savedEvery": {
     "message": "Cada colección en su propia carpeta"
+  },
+  "savedUnassigned": {
+    "message": "Publicaciones sin colección"
   },
   "export": {
     "message": "Exportar"
@@ -441,6 +453,75 @@
   },
   "actSavedEvery": {
     "message": "Exportar todas las colecciones"
+  },
+  "actSavedUnassigned": {
+    "message": "Exportar publicaciones sin colección"
+  },
+  "actUrlList": {
+    "message": "Exportar lista de URLs"
+  },
+  "actDualCodec": {
+    "message": "Exportar pares de doble códec"
+  },
+  "pause": {
+    "message": "Pausar"
+  },
+  "resume": {
+    "message": "Reanudar"
+  },
+  "cancel": {
+    "message": "Cancelar"
+  },
+  "paused": {
+    "message": "Pausado"
+  },
+  "pausedHint": {
+    "message": "Programación pausada; finalizando escrituras activas"
+  },
+  "resuming": {
+    "message": "Reanudando"
+  },
+  "cancelling": {
+    "message": "Cancelando"
+  },
+  "cancellingHint": {
+    "message": "Guardando archivos completados…"
+  },
+  "optDirectToDisk": {
+    "message": "Archivo SQLite directo a disco (sin ZIP obligatorio)"
+  },
+  "hostDashTitle": {
+    "message": "Panel de Archivo y Almacenamiento"
+  },
+  "refreshDash": {
+    "message": "Actualizar"
+  },
+  "optZipBtn": {
+    "message": "Crear ZIP opcional"
+  },
+  "startSeq": {
+    "message": "Inicio #"
+  },
+  "endSeq": {
+    "message": "Fin #"
+  },
+  "selectedCodes": {
+    "message": "Códigos específicos (opcional)"
+  },
+  "optRetryFailed": {
+    "message": "Reintentar solo elementos fallidos / interrumpidos"
+  },
+  "optForceRedownload": {
+    "message": "Forzar redescarga de archivos completados"
+  },
+  "previewSelection": {
+    "message": "Vista previa de cantidad y tamaño"
+  },
+  "ledgerPrev": {
+    "message": "Anterior"
+  },
+  "ledgerNext": {
+    "message": "Siguiente"
   },
   "actSavedOne": {
     "message": "Exportar «$WHO$»",

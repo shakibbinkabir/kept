@@ -41,3 +41,19 @@ export function fileBase(pattern, { folder = false, username = "", takenAt = 0, 
   const vals = { username: ident(username), date: dateStr(takenAt), time, code: ident(code), index: pad(index, 3) };
   return p.replace(/\{(\w+)\}/g, (m, k) => vals[k] ?? m).replace(/^[.\s]+|[.\s]+$/g, "") || ident(code);
 }
+
+export function savedExportName(which, collectionName, stamp) {
+  let label;
+  if (which === "all") {
+    label = "All_Saved_Posts";
+  } else if (which === "unassigned") {
+    label = "Unassigned";
+  } else if (which === "every") {
+    label = "Collections";
+  } else {
+    const raw = String(collectionName || "").trim();
+    const cleaned = raw ? sanitize(raw) : "";
+    label = cleaned && cleaned !== "untitled" ? cleaned : "Unknown_Collection";
+  }
+  return `${label}_${stamp}`;
+}

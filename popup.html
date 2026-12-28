@@ -118,6 +118,8 @@
         <option value="profilePic" data-i18n="modeProfilePic">Profile picture</option>
         <option value="post" data-i18n="modePost">This post / reel</option>
         <option value="saved" data-i18n="modeSaved">My saved posts and collections</option>
+        <option value="urlList" data-i18n="modeUrlList">URL list (PoC)</option>
+        <option value="dualCodecValidation" data-i18n="modeDualCodec">Dual-codec validation (VP9 + H.264)</option>
         <option value="archive" data-i18n="modeArchive">My archived stories</option>
         <option value="myaudience" data-i18n="modeMyAudience">My followers and following (CSV)</option>
         <option value="audience" data-i18n="modeAudience">Their followers and following (up to 1,000)</option>
@@ -128,8 +130,30 @@
       <label class="field-label" for="collectionSelect" data-i18n="whichSaved">Which saved posts</label>
       <select id="collectionSelect">
         <option value="all" data-i18n="savedAll">All saved posts</option>
+        <option value="unassigned" data-i18n="savedUnassigned">Unassigned posts</option>
         <option value="every" data-i18n="savedEvery">Every collection, each in its own folder</option>
       </select>
+    </div>
+
+    <div class="field" id="urlListField" hidden>
+      <label class="field-label" for="urlListInput" data-i18n="urlListLabel">Post / Reel URLs or PoC manifest JSON</label>
+      <textarea id="urlListInput" rows="5" spellcheck="false" placeholder="https://www.instagram.com/reel/...&#10;or paste poc_10_unassigned_manifest.json" style="width:100%;font-family:monospace;font-size:11px;padding:6px;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--text);resize:vertical;"></textarea>
+      <div class="field-row" style="margin-top:6px;">
+        <div><label class="field-label" for="startSeqInput" data-i18n="startSeq">Start #</label><input type="number" id="startSeqInput" min="1" placeholder="1" /></div>
+        <div><label class="field-label" for="endSeqInput" data-i18n="endSeq">End #</label><input type="number" id="endSeqInput" min="1" placeholder="All" /></div>
+      </div>
+      <div class="field" style="margin-top:4px;">
+        <label class="field-label" for="selectedCodesInput" data-i18n="selectedCodes">Specific shortcodes (optional)</label>
+        <input type="text" id="selectedCodesInput" placeholder="Dfnc7pnh7yx, Dc4ud1YMHjP" spellcheck="false" />
+      </div>
+      <div class="save-opts" style="margin-top:4px;">
+        <label class="check"><input type="checkbox" id="optRetryFailed" /> <span data-i18n="optRetryFailed">Retry failed / interrupted items only</span></label>
+        <label class="check"><input type="checkbox" id="optForceRedownload" /> <span data-i18n="optForceRedownload">Force redownload selected completed files</span></label>
+      </div>
+      <div style="margin-top:4px;display:flex;gap:6px;align-items:center;">
+        <button type="button" class="btn-secondary" id="previewSelectionBtn" data-i18n="previewSelection">Preview Count &amp; Size</button>
+        <span id="selectionPreviewText" style="font-size:11px;color:var(--muted);"></span>
+      </div>
     </div>
 
     <button id="profileExportBtn" class="btn-primary btn-wide btn-main" data-i18n="export">Export</button>
@@ -146,6 +170,11 @@
       <div class="status-text">
         <span class="status-label" id="pStatusText">Ready<span class="sub" id="pStatusSub"></span></span>
         <span class="count-row"><span class="count" id="pCount">0</span> <span class="count-label" id="pCountLabel">progress</span></span>
+        <div class="status-actions" id="pControls" hidden style="display:flex;gap:6px;margin-top:6px;">
+          <button type="button" class="btn-secondary" id="pPauseBtn" data-i18n="pause">Pause</button>
+          <button type="button" class="btn-secondary" id="pResumeBtn" data-i18n="resume" hidden>Resume</button>
+          <button type="button" class="btn-secondary" id="pCancelBtn" data-i18n="cancel">Cancel</button>
+        </div>
       </div>
     </div>
 
@@ -169,7 +198,12 @@
           <div><label class="field-label" for="fromInput" data-i18n="from">From</label><input type="date" id="fromInput" /></div>
           <div><label class="field-label" for="toInput" data-i18n="to">To</label><input type="date" id="toInput" /></div>
         </div>
+        <div class="field" id="stopAtField">
+          <label class="field-label" for="stopAtInput">Stop at shortcode (saved order, optional)</label>
+          <input type="text" id="stopAtInput" placeholder="e.g. Dgdnh7eCoRr (or paste Reel URL)" spellcheck="false" />
+        </div>
         <div class="save-opts" id="saveOpts">
+          <label class="check" title="Write verified media directly to Instagram_Archive/ via the local SQLite host (no ZIP required)"><input type="checkbox" id="optDirectToDisk" checked /> <span data-i18n="optDirectToDisk">Direct-to-Disk SQLite archive (no mandatory ZIP)</span></label>
           <label class="check" title="Files go straight into Downloads/Instagram/&lt;account&gt;/&lt;type&gt;/, with no 4 GB limit"><input type="checkbox" id="optFolder" /> <span data-i18n="optFolder">Save as files in a folder, not a ZIP (no size limit)</span></label>
           <label class="check"><input type="checkbox" id="optOnlyNew" /> <span data-i18n="optOnlyNew">Only what I haven't downloaded yet (also resumes a stopped export)</span></label>
           <label class="check" title="Instagram keeps its sharpest video as separate picture and sound; Kept joins them"><input type="checkbox" id="optBestVideo" checked /> <span data-i18n="optBestVideo">Best-quality video (up to 1080p)</span></label>
@@ -185,6 +219,36 @@
         </div>
       </div>
     </details>
+    <div class="card status-card" id="hostDashboardCard" style="margin-top:8px;font-size:11px;display:block;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+        <strong data-i18n="hostDashTitle">Archive &amp; Storage Dashboard</strong>
+        <button type="button" class="link-btn" id="refreshDashBtn" data-i18n="refreshDash">Refresh</button>
+      </div>
+      <div id="hostDashBody" style="color:var(--muted);">Local host offline (ZIP/Folder fallback active)</div>
+      <div id="jobsListBody" style="margin-top:6px;font-size:10px;"></div>
+      <div style="margin-top:6px;display:flex;gap:6px;">
+        <button type="button" class="btn-secondary" id="optZipBtn" data-i18n="optZipBtn">Create Optional ZIP</button>
+      </div>
+      <div id="ledgerPanel" style="margin-top:8px;border-top:1px solid var(--border);padding-top:6px;">
+        <div style="display:flex;gap:4px;margin-bottom:4px;">
+          <input type="text" id="ledgerSearchInput" placeholder="Search shortcode / ID / creator" style="flex:1;font-size:11px;" />
+          <select id="ledgerStatusFilter" style="font-size:11px;">
+            <option value="">All</option>
+            <option value="completed">Completed</option>
+            <option value="pending">Pending</option>
+            <option value="interrupted">Interrupted</option>
+            <option value="failed">Failed</option>
+          </select>
+        </div>
+        <div id="ledgerMeta" style="font-size:10px;color:var(--muted);margin-bottom:4px;"></div>
+        <div id="ledgerBody" style="max-height:140px;overflow:auto;font-family:monospace;font-size:10px;"></div>
+        <div style="display:flex;justify-content:space-between;margin-top:4px;">
+          <button type="button" class="btn-ghost" id="ledgerPrevBtn" data-i18n="ledgerPrev">Prev</button>
+          <span id="ledgerPageLabel" style="font-size:10px;color:var(--muted);">Page 1</span>
+          <button type="button" class="btn-ghost" id="ledgerNextBtn" data-i18n="ledgerNext">Next</button>
+        </div>
+      </div>
+    </div>
   </section>
   </main>
 
