@@ -11,14 +11,17 @@
     "downloads",
     "downloads.open",
     "offscreen",
-    "storage"
+    "storage",
+    "power"
   ],
   "host_permissions": [
     "https://www.instagram.com/*",
     "https://i.instagram.com/*",
     "https://*.cdninstagram.com/*",
     "https://*.fbcdn.net/*",
-    "https://*.fbsbx.com/*"
+    "https://*.fbsbx.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
   ],
   "background": {
     "service_worker": "background.js"

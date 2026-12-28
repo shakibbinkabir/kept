@@ -122,6 +122,15 @@
   "modeSaved": {
     "message": "আমার সেভ করা পোস্ট ও কালেকশন"
   },
+  "modeUrlList": {
+    "message": "URL তালিকা (PoC)"
+  },
+  "modeDualCodec": {
+    "message": "ডুয়াল-কোডেক যাচাইকরণ (VP9 + H.264)"
+  },
+  "urlListLabel": {
+    "message": "পোস্ট / রিল URL বা PoC ম্যানিফেস্ট JSON"
+  },
   "modeArchive": {
     "message": "আমার আর্কাইভ করা স্টোরি"
   },
@@ -139,6 +148,9 @@
   },
   "savedEvery": {
     "message": "প্রতিটি কালেকশন আলাদা ফোল্ডারে"
+  },
+  "savedUnassigned": {
+    "message": "কালেকশনবিহীন পোস্ট"
   },
   "export": {
     "message": "এক্সপোর্ট"
@@ -441,6 +453,75 @@
   },
   "actSavedEvery": {
     "message": "প্রতিটি কালেকশন এক্সপোর্ট"
+  },
+  "actSavedUnassigned": {
+    "message": "কালেকশনবিহীন পোস্ট এক্সপোর্ট"
+  },
+  "actUrlList": {
+    "message": "URL তালিকা এক্সপোর্ট"
+  },
+  "actDualCodec": {
+    "message": "ডুয়াল-কোডেক জোড়া এক্সপোর্ট"
+  },
+  "pause": {
+    "message": "বিরতি"
+  },
+  "resume": {
+    "message": "পুনরায় শুরু"
+  },
+  "cancel": {
+    "message": "বাতিল"
+  },
+  "paused": {
+    "message": "বিরতিতে"
+  },
+  "pausedHint": {
+    "message": "নতুন কাজ বন্ধ; সক্রিয় লেখা শেষ হচ্ছে"
+  },
+  "resuming": {
+    "message": "পুনরায় শুরু হচ্ছে"
+  },
+  "cancelling": {
+    "message": "বাতিল হচ্ছে"
+  },
+  "cancellingHint": {
+    "message": "সম্পন্ন ফাইল সংরক্ষণ হচ্ছে…"
+  },
+  "optDirectToDisk": {
+    "message": "ডাইরেক্ট-টু-ডিস্ক SQLite আর্কাইভ (ZIP বাধ্যতামূলক নয়)"
+  },
+  "hostDashTitle": {
+    "message": "আর্কাইভ ও স্টোরেজ ড্যাশবোর্ড"
+  },
+  "refreshDash": {
+    "message": "রিফ্রেশ"
+  },
+  "optZipBtn": {
+    "message": "ঐচ্ছিক ZIP তৈরি করুন"
+  },
+  "startSeq": {
+    "message": "শুরু #"
+  },
+  "endSeq": {
+    "message": "শেষ #"
+  },
+  "selectedCodes": {
+    "message": "নির্দিষ্ট শর্টকোড (ঐচ্ছিক)"
+  },
+  "optRetryFailed": {
+    "message": "শুধু ব্যর্থ / বিঘ্নিত আইটেম পুনরায় চেষ্টা"
+  },
+  "optForceRedownload": {
+    "message": "নির্বাচিত সম্পন্ন ফাইল পুনরায় ডাউনলোড"
+  },
+  "previewSelection": {
+    "message": "সংখ্যা ও আকার প্রিভিউ"
+  },
+  "ledgerPrev": {
+    "message": "পূর্ববর্তী"
+  },
+  "ledgerNext": {
+    "message": "পরবর্তী"
   },
   "actSavedOne": {
     "message": "“$WHO$” এক্সপোর্ট",

@@ -22,4 +22,14 @@ assert.equal(record.startedAt, "1970-01-01T00:00:00.000Z");
 assert.ok(byName["evidence/README.txt"].includes(out.fingerprint));
 assert.ok(byName["evidence/log.txt"].includes("started"));
 
+{
+  const fs = await import("node:fs");
+  const html = fs.readFileSync(new URL("../popup.html", import.meta.url), "utf8");
+  assert.equal((html.match(/id="hostDashboardCard"/g) || []).length, 1);
+  assert.equal((html.match(/id="hostDashBody"/g) || []).length, 1);
+  const profileIdx = html.indexOf('id="profilePanel"');
+  const dashIdx = html.indexOf('id="hostDashboardCard"');
+  assert.ok(profileIdx !== -1 && dashIdx > profileIdx, "hostDashboardCard must be inside profilePanel");
+}
+
 console.log("evidence ok");

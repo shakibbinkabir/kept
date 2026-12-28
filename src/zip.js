@@ -49,12 +49,10 @@ function dosDateTime(date) {
 }
 
 /**
- * Build a ZIP archive.
- * @param {Array<{path: string, bytes: Uint8Array, date?: Date}>} entries
- * @param {Date} [modDate] modification stamp for entries without their own date
- * @returns {Uint8Array}
+ * Build a ZIP archive as an array of Uint8Array parts (zero giant-buffer copy).
+ * Ideal for passing directly to `new Blob(parts, { type: "application/zip" })`.
  */
-export function createZip(entries, modDate = new Date()) {
+export function createZipParts(entries, modDate = new Date()) {
   const localParts = [];
   const centralParts = [];
   let offset = 0;
@@ -126,19 +124,25 @@ export function createZip(entries, modDate = new Date()) {
   ev.setUint32(16, centralOffset, true);
   ev.setUint16(20, 0, true); // comment length
 
-  // ---- Concatenate everything ----
-  const total = centralOffset + centralSize + eocd.length;
-  const out = new Uint8Array(total);
-  let pos = 0;
-  for (const part of localParts) {
-    out.set(part, pos);
-    pos += part.length;
-  }
-  for (const part of centralParts) {
-    out.set(part, pos);
-    pos += part.length;
-  }
-  out.set(eocd, pos);
+  return {
+    parts: [...localParts, ...centralParts, eocd],
+    totalSize: centralOffset + centralSize + eocd.length,
+  };
+}
 
+/**
+ * Build a ZIP archive as a single Uint8Array.
+ * @param {Array<{path: string, bytes: Uint8Array, date?: Date}>} entries
+ * @param {Date} [modDate] modification stamp for entries without their own date
+ * @returns {Uint8Array}
+ */
+export function createZip(entries, modDate = new Date()) {
+  const { parts, totalSize } = createZipParts(entries, modDate);
+  const out = new Uint8Array(totalSize);
+  let pos = 0;
+  for (const part of parts) {
+    out.set(part, pos);
+    pos += part.length;
+  }
   return out;
 }

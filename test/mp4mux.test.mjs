@@ -76,7 +76,8 @@ const manifest = `<MPD><Period><AdaptationSet><Representation id="a" mimeType="v
 <Representation id="b" mimeType="video/mp4" bandwidth="1400" width="1080" height="1920"><BaseURL>https://x/v1080.mp4</BaseURL></Representation></AdaptationSet>
 <AdaptationSet><Representation id="c" mimeType="audio/mp4" bandwidth="80"><BaseURL>https://x/a.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>`;
 assert.deepEqual(bestDash(manifest, 1280), { video: "https://x/v1080.mp4", audio: "https://x/a.mp4", height: 1920 });
-assert.equal(bestDash(manifest, 1920), null, "no better than the ordinary file");
+assert.deepEqual(bestDash(manifest, 1920), { video: "https://x/v1080.mp4", audio: "https://x/a.mp4", height: 1920 }, "equal height with audio still prefers DASH");
+assert.equal(bestDash(manifest, 2160), null, "strictly lower height than ordinary file");
 assert.equal(bestDash("", 0), null);
 
 console.log("mp4mux ok");

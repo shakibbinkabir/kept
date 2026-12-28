@@ -12,6 +12,87 @@ const OFFSCREEN_URL = "offscreen.html";
 
 let jobCounter = 0;
 const pendingDownloads = new Map(); // downloadId -> { url, jobId }
+let activeJobId = null;
+
+function keepAwakeForJob(jobId) {
+  activeJobId = jobId;
+  try {
+    chrome.power?.requestKeepAwake?.("system");
+  } catch {}
+  chrome.storage?.local?.set({ "kept:activeJob": { jobId, state: "downloading", updatedAt: Date.now() } }).catch(() => {});
+}
+
+function releaseKeepAwake(state = "idle") {
+  try {
+    chrome.power?.releaseKeepAwake?.();
+  } catch {}
+  if (state === "idle" || state === "completed" || state === "failed") {
+    activeJobId = null;
+    chrome.storage?.local?.remove?.("kept:activeJob").catch(() => {});
+  } else if (activeJobId) {
+    chrome.storage?.local?.set({ "kept:activeJob": { jobId: activeJobId, state, updatedAt: Date.now() } }).catch(() => {});
+  }
+}
+
+// Detect Windows sleep/wake gaps: if >30s passes between 5s ticks while a job is active,
+// safely mark it waiting_to_resume and trigger resume on wake.
+let lastWakeTick = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  const gap = now - lastWakeTick;
+  lastWakeTick = now;
+  if (gap > 30000 && activeJobId) {
+    chrome.storage?.local?.set({ "kept:activeJob": { jobId: activeJobId, state: "waiting_to_resume", updatedAt: now } }).catch(() => {});
+    chrome.runtime.sendMessage({ target: "offscreen", type: "RESUME_EXPORT", jobId: activeJobId }).catch(() => {});
+  }
+}, 5000);
+
+// Opt-in AntiGravity-to-Kept local command poller (disabled by default; enable via kept:bridgeEnabled=true).
+const HOST_BASE = "http://127.0.0.1:8765";
+const commandJobs = new Map(); // jobId -> command_id
+
+async function ackCommand(commandId, status, detail = "") {
+  if (!commandId) return;
+  await fetch(`${HOST_BASE}/commands/ack`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ command_id: commandId, status, detail }),
+  }).catch(() => {});
+}
+
+async function pollNextCommand() {
+  if (activeJobId) return; // Do not start a conflicting export
+  const flag = (await chrome.storage?.local?.get?.("kept:bridgeEnabled"))?.["kept:bridgeEnabled"];
+  if (flag !== true) return;
+  try {
+    const res = await fetch(`${HOST_BASE}/commands/next`, { signal: AbortSignal.timeout(1500) });
+    if (!res.ok) return;
+    const data = await res.json();
+    const cmd = data?.command;
+    if (!cmd || !Array.isArray(cmd.urls) || !cmd.urls.length) return;
+    await ensureOffscreen();
+    const jobId = `job_cmd_${Date.now()}_${++jobCounter}`;
+    commandJobs.set(jobId, cmd.command_id);
+    await ackCommand(cmd.command_id, "running", `Dispatched as ${jobId}`);
+    const mode = cmd.options?.mode === "saved" ? "saved" : "urlList";
+    const options = {
+      ...(cmd.options || {}),
+      ...(mode === "urlList" ? { urlList: cmd.urls.join("\n") } : {}),
+      accountId: cmd.account_id,
+    };
+    chrome.runtime.sendMessage({
+      target: "offscreen",
+      type: "RUN_EXPORT",
+      job: { jobId, mode, username: "", options, seenKey: null, seen: null, snapshot: null },
+    });
+    setBadge("…");
+    keepAwakeForJob(jobId);
+  } catch {
+    // Host offline or network error: fail silently without disrupting Chrome.
+  }
+}
+
+setInterval(() => { pollNextCommand(); }, 5000);
 
 /* ===== downloads ===== */
 
@@ -87,7 +168,7 @@ function rememberSeen(key, ids) {
     .catch(() => {});
 }
 
-const MULTI = ["posts", "images", "reels", "stories", "highlights", "saved", "tagged", "archive"];
+const MULTI = ["posts", "images", "reels", "stories", "highlights", "saved", "tagged", "archive", "urlList"];
 
 /* ===== finished jobs: their files, and the history ===== */
 
@@ -143,7 +224,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         await ensureOffscreen();
         const options = msg.options || {};
-        const who = String(msg.mode === "saved" ? `you/${options.collection || "all"}` : msg.mode === "archive" ? "you" : msg.username || options.highlightId || "").toLowerCase();
+        const who = String(msg.mode === "saved" ? `you/${options.collection || "all"}` : msg.mode === "urlList" ? "you/urllist" : msg.mode === "dualCodecValidation" ? "you/dualcodec" : msg.mode === "archive" ? "you" : msg.username || options.highlightId || "").toLowerCase();
         const seenKey = !chat && MULTI.includes(msg.mode) ? `seen:${who}:${msg.mode}` : null;
         const seen = seenKey && options.onlyNew ? (await chrome.storage.local.get(seenKey))[seenKey] || [] : null;
         const snapshot = msg.mode === "myaudience" ? (await chrome.storage.local.get("audience:me"))["audience:me"] || null : null;
@@ -155,6 +236,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             : { jobId, mode: msg.mode, username: msg.username, options, seenKey, seen, snapshot },
         });
         setBadge("…");
+        keepAwakeForJob(jobId);
         sendResponse({ ok: true, jobId });
       } catch (err) {
         sendResponse({ ok: false, error: err?.message || "Could not start export." });
@@ -174,6 +256,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!tab) throw new Error("Open instagram.com in a tab (logged in), then try again.");
         await chrome.tabs.sendMessage(tab.id, { action: "EXPORT_CHATS", jobId, ids: msg.ids, folders: msg.folders, from: msg.from, to: msg.to, options: msg.options || {} });
         setBadge("…");
+        keepAwakeForJob(jobId);
         sendResponse({ ok: true, jobId });
       } catch (err) {
         sendResponse({ ok: false, error: err?.message || "Could not start the export." });
@@ -274,6 +357,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   // From offscreen (folder mode): every file handed to Chrome.
   if (msg?.type === "EXPORT_DONE") {
+    const cid = commandJobs.get(msg.jobId);
+    if (cid) { commandJobs.delete(msg.jobId); ackCommand(cid, "completed", msg.filename || ""); }
+    releaseKeepAwake("completed");
     clearBadgeSoon("✓");
     addHistory(msg);
     return; // popup renders it
@@ -319,6 +405,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   // From offscreen: a failure.
   if (msg?.type === "EXPORT_ERROR") {
+    const cid = commandJobs.get(msg.jobId);
+    if (cid) { commandJobs.delete(msg.jobId); ackCommand(cid, "failed", msg.error || "export error"); }
+    releaseKeepAwake("failed");
     clearBadgeSoon("!");
     return; // popup renders the message
   }
